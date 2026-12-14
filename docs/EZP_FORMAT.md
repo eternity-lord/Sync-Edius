@@ -393,6 +393,56 @@ in `MaterialInfo.xml`, in `Media/SourceList/.../FileName`, and in the
 
 ---
 
+
+### 4.6 Two copies of every length
+
+EDIUS stores each file source's length twice and compares them on open:
+`Src.DurV == VIFO.TotalFrames` and `Src.DurA == AIFO.TotalSamples`.
+All 179 real audio-bearing sources of the sample satisfy both, and
+`DurA == floor(DurV * 48000 * fps.den / fps.num)` (integer truncation, not
+rounding — `round()` is off by one sample in 101/179 cases).
+
+v2 patched `TotalFrames`/`TotalSamples` but left `Src.DurV/DurA` at the
+template's values (5736 / 4593388 vs 7192 / 5759353), and EDIUS refused to
+open *either* file — no recovery dialog, just rejection. Derive both from one
+`frame_count`/`sample_count` pair so they cannot drift.
+
+### 4.7 Integers are type-tagged
+
+`SourceId`, `FileSize`, `Source/Id`, `ID` are `TAG_INT64` (0x70) in the
+template; lengths and positions (`TotalFrames`, `TotalSamples`, `Duration`,
+`Start`, `End`, `DurV`, `DurA`) are `TAG_BLOB` (0x78). Rewriting a field with
+`set_uint` forced 0x78 on everything, turning the identity fields into blobs —
+the reader answered *"the supplied user buffer is not valid for the requested
+operation (0x800706f8)"*. `Node.set_uint` now keeps whichever integer tag the
+node already carries.
+
+`CompareParam` is a 24-byte fingerprint: `[0:4]` kind=1, `[4:12]` FILETIME
+low/high, `[12:16]` an unrelated flags field, **`[16:24]` a 64-bit LE file
+size** (193/193 sample sources). Writing the size at `[12:16]` corrupted it.
+
+### 4.8 `MatchName` is the importer plug-in, not a label
+
+`Imp/MatchName` holds `Canopus Co., Ltd. Fragmented MP4 importer` etc. — the
+name of the EDIUS importer that reads the file. v2 overwrote it with
+`"SyncForge media importer"`, a plug-in EDIUS does not ship. Keep the cloned
+prototype's value.
+
+### 4.9 `ClipGroupList` links clip IDs
+
+`TimelineSequence/ClipGroupList` has one `ClipGroup {Clip{ID,CLASS}×n}` per
+linked video/audio clip pair (179 groups / 358 ids in the sample; the
+clip-less template sequence has no node at all). Blanking the clips without
+rebuilding the list left 358 dangling ids — the v1 "recovered the file as far
+as possible" dialog.
+
+### 4.10 Type-00 "null" sources are referenced by the decor clips
+
+Every template sequence keeps one clip each on the transition (type 4) and
+effect (type 5) tracks; both carry `SourceName = null`, `SourceId = <a type-00
+source with FileName "null">`. A media-database rebuild must keep any source a
+surviving clip still references, or those two clips dangle.
+
 ## 6. Where each "known value" lives — map
 
 Because the promised README of known values does not exist, this table maps

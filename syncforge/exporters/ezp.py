@@ -351,14 +351,42 @@ def _imp_prototype(src: Node) -> Optional[Node]:
 
 
 def _fill_imp(
-    imp: Node,
+    src: Node,
     sm,
     doc: "TimelineDoc",
     fps: Fraction,
     report: "EzpReport",
 ) -> None:
-    """Point a cloned `Source/…/Imp` record at one SyncForge media file."""
-    i = imp
+    """Point a cloned `Src/ImpList/Imp` record at one SyncForge media file.
+
+    Patches both the `Src` durations and the `Imp` stream descriptions and keeps
+    them agreeing.  EDIUS stores the length twice — `Src.DurV` ==
+    `VIFO.TotalFrames` and `Src.DurA` == `AIFO.TotalSamples` for all 236 sample
+    sources.  A record where only one of the pair was updated made the project
+    unopenable (0x800706f8): the v1 conservative export "recovered" and the v2
+    did not open at all.
+    """
+    imp_list = g(src, "ImpList")
+    i = imp_list.children[0] if imp_list is not None and imp_list.children else None
+    if i is None:
+        return
+    frame_count = int(sm.duration_frames or 0)
+    sample_rate = int(doc.sample_rate or 48000)
+    # EDIUS derives the audio length from the frame count and **truncates**:
+    # all 179 real audio-bearing sources of the sample satisfy
+    # DurA == floor(DurV * 48000 * fps.den / fps.num).  Integer arithmetic so a
+    # 24 h source cannot lose precision.  (round() was off by one sample.)
+    if frame_count:
+        sample_count = (frame_count * sample_rate * fps.denominator) // fps.numerator
+    else:
+        sample_count = 0
+
+    # --- the Src container's own span (must equal the Imp totals) ------
+    for name, value in (("InV", 0), ("DurV", frame_count), ("InA", 0), ("DurA", sample_count)):
+        node = g(src, name)
+        if node is not None:
+            _set_int(node, value, report, f"Src.{name}")
+
     rate_num, rate_den = fps.numerator, fps.denominator
     fn = g(i, "FileName")
     if fn is not None:
@@ -372,13 +400,22 @@ def _fill_imp(
         if fs is not None:
             fs.set_uint(sm.size, max(len(fs.value), _min_bytes(sm.size)))
         cp = g(i, "CompareParam")
-        if cp is not None and len(cp.value) >= 16:
+        # 24-byte fingerprint: [0:4] kind=1, [4:12] LastWriteTime low/high,
+        # [12:16] an unrelated flags field (kept from the prototype), and
+        # [16:24] the 64-bit little-endian file size.  Verified on the sample:
+        # 193/193 sources have FileSize == (hi<<32)|lo at [16:24].
+        # (v2 wrote it to [12:16], which is why EDIUS called the file invalid.)
+        if cp is not None and len(cp.value) >= 24:
             b = bytearray(cp.value)
-            b[12:16] = int(sm.size).to_bytes(4, "little", signed=False)
+            b[16:24] = int(sm.size).to_bytes(8, "little", signed=False)
             cp.value = bytes(b)
-    mn = g(i, "MatchName")
-    if mn is not None:
-        mn.set_text("SyncForge media importer")
+    # `MatchName` is the *importer plug-in* EDIUS resolves the file with —
+    # "Canopus Co., Ltd. Fragmented MP4 importer" for .mp4 in the sample.  It
+    # is not a free-form label: inventing a name EDIUS does not ship leaves the
+    # media database pointing at a plug-in that cannot be loaded.  The cloned
+    # prototype already carries the right importer for an MP4 file, so leave it
+    # untouched (v2 overwrote it with "SyncForge media importer").
+    # (DriveMatchName / Parameter / time stamps stay from the prototype too.)
     # per-source stream description
     for key, is_video in (("VIFO", True), ("MVIFO", True), ("AIFO", False)):
         holder = g(i, key)
@@ -397,18 +434,23 @@ def _fill_imp(
             if d is not None:
                 _set_int(d, rate_den, report, "FrameRate.den")
         # A 2 h 59.94 clip is 431 568 frames, i.e. 3 bytes are not enough.
-        # `_set_int` widens the field when needed and the width is stored
-        # per node (`len_form`), so a grown field re-serialises correctly.
-        tf = g(target, "TotalFrames")
-        if tf is not None and sm.duration_frames:
-            _set_int(tf, sm.duration_frames, report, "TotalFrames")
-        sr = g(target, "SamplingRate")
-        if sr is not None:
-            _set_int(sr, doc.sample_rate or 48000, report, "SamplingRate")
-        ts = g(target, "TotalSamples")
-        if ts is not None and sm.duration_frames:
-            dur_s = float(sm.duration_frames) / float(fps)
-            _set_int(ts, int(dur_s * (doc.sample_rate or 48000)), report, "TotalSamples")
+        # `_set_int` widens the field when needed and the width is stored per
+        # node (`len_form`), so a grown field re-serialises correctly.
+        #
+        # These must equal Src.DurV / Src.DurA exactly (verified on all 236
+        # sample sources).  Both come from `frame_count` / `sample_count`
+        # above, so they cannot drift apart.
+        if key in ("VIFO", "MVIFO"):
+            tf = g(target, "TotalFrames")
+            if tf is not None and frame_count:
+                _set_int(tf, frame_count, report, "TotalFrames")
+        else:
+            sr = g(target, "SamplingRate")
+            if sr is not None:
+                _set_int(sr, sample_rate, report, "SamplingRate")
+            ts = g(target, "TotalSamples")
+            if ts is not None and sample_count:
+                _set_int(ts, sample_count, report, "TotalSamples")
 
 
 def _rebuild_media_db(
@@ -417,6 +459,7 @@ def _rebuild_media_db(
     doc: TimelineDoc,
     media_ids: Dict[str, int],
     report: EzpReport,
+    keep_source_ids: Optional[set] = None,
 ) -> None:
     """Rewrite Media/SourceList so every timeline clip resolves to a real file.
 
@@ -458,8 +501,10 @@ def _rebuild_media_db(
             our_seq = gg.value
 
     keep = []
+    referenced = set(keep_source_ids or ())
     for src in sl.children:
         t = g(src, "Type")
+        sid_node = g(src, "Id")
         if t is not None and t.uint() == 3:
             if our_seq is None:
                 keep.append(src)
@@ -467,6 +512,14 @@ def _rebuild_media_db(
             sg = g(src, "TimelineSequenceGUID")
             if sg is not None and sg.value == our_seq:
                 keep.append(src)
+        elif (
+            t is not None and t.uint() == 0
+            and sid_node is not None and sid_node.uint() in referenced
+        ):
+            # the template's "null" placeholder sources are what the
+            # transition/effect clips we keep verbatim point at; dropping
+            # them left those two clips with a dangling SourceId
+            keep.append(src)
     report.warnings.append(
         f"media database: dropped {len(sl.children) - len(keep)} template media "
         "entries, kept the sequence references"
@@ -490,9 +543,8 @@ def _rebuild_media_db(
         srclist.children = [src]
         imp = g(src, "ImpList")
         imp.children = [copy.deepcopy(proto_imp)]
-        i = imp.children[0]
 
-        _fill_imp(imp.children[0], sm, doc, fps, report)
+        _fill_imp(src, sm, doc, fps, report)
         out_sources.append(rec)
         added += 1
 
@@ -547,7 +599,7 @@ def _append_media_sources(
         g(g(g(rec, "SrcSetList"), "SrcSet"), "SrcList").children = [src]
         imp_list = g(src, "ImpList")
         imp_list.children = [copy.deepcopy(proto_imp)]
-        _fill_imp(imp_list.children[0], sm, doc, fps, report)
+        _fill_imp(src, sm, doc, fps, report)
         sl.children.append(rec)
         added += 1
     proj.entries[ews] = serialise(roots)
@@ -717,6 +769,7 @@ def export_ezp(
     a_tracks = [t for t in doc.tracks if t.kind == "audio" and t.clips]
 
     used_ids: Dict[int, str] = {}
+    created: List[tuple] = []
 
     for list_node, want, list_type in ((vlist, v_tracks, TRACKLIST_VIDEO), (alist, a_tracks, TRACKLIST_AUDIO)):
         _fit_track_count(list_node, len(want), list_type, id_pool.value, seq, report)
@@ -726,12 +779,19 @@ def export_ezp(
             cl = _blank_clip_list(node)
             for clip in sorted(track.clips, key=lambda c: c.start_frame):
                 tid_node = g(node, "ID")
-                cl.add(_make_clip(proto, clip, track.kind, id_pool, used_ids, report, doc,
-                                  tid_node.sint() if tid_node is not None else None,
-                                  media_ids.get(clip.media.path)))
+                new_clip = _make_clip(proto, clip, track.kind, id_pool, used_ids, report, doc,
+                                      tid_node.sint() if tid_node is not None else None,
+                                      media_ids.get(clip.media.path))
+                cl.add(new_clip)
+                created.append((clip, new_clip))
                 report.clips += 1
     report.tracks = len(v_tracks) + len(a_tracks)
     report.decor_clips = _count_decor_clips(seq)
+
+    # The template's ClipGroupList links the *template's* video/audio clip pairs.
+    # Those clips are gone, so every entry would dangle.  Rebuild it from the
+    # documented `link_id` field (clips that share a link_id form one group).
+    _rebuild_clip_groups(seq, created, report)
 
     # --- serialise and re-verify -------------------------------------
     blob = serialise(roots)
@@ -750,7 +810,10 @@ def export_ezp(
     else:
         _prune_other_sequences(proj, best_name, report.sequence or "", report)
         if media_ids:
-            _rebuild_media_db(proj, ews, doc, media_ids, report)
+            _rebuild_media_db(
+                proj, ews, doc, media_ids, report,
+                keep_source_ids=_referenced_source_ids(seq) - set(media_ids.values()),
+            )
         _rebuild_material_info(proj, Path(out_path), doc, report)
     proj.save(Path(out_path))
 
@@ -846,12 +909,12 @@ def _fit_track_count(list_node: Node, want: int, list_type: int, id_start: int, 
             seen += 1
             if seen <= want:
                 keep.append(t)
-            else:
-                report.warnings.append(
-                    f"template had {have} {('video' if list_type == TRACKLIST_VIDEO else 'audio')} "
-                    f"tracks, {have - want} empty one(s) removed"
-                )
         list_node.children = keep
+        if have > want:
+            report.warnings.append(
+                f"template had {have} {('video' if list_type == TRACKLIST_VIDEO else 'audio')} "
+                f"tracks, {have - want} empty one(s) removed"
+            )
         return
 
     # clone the last real track to grow
@@ -950,6 +1013,107 @@ def _patch_track(track: Node, name: str, number: int, list_type: int) -> None:
     # the template's value has proven safe in the round-trip.
 
 
+def _referenced_source_ids(seq: Node) -> set:
+    """SourceId values of every clip still in the sequence.
+
+    After we rewrite the V/A tracks this is our clips plus the template's
+    transition/effect placeholder clips (which point at type-00 "null"
+    sources).  The media DB rebuild must not drop a source anything refers to.
+    """
+    out = set()
+    all_tracks = g(seq, "AllTracks")
+    if all_tracks is None:
+        return out
+    for tl in all_tracks.children:
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            cl = g(body, "ClipList") if body is not None else None
+            if cl is None:
+                continue
+            for c in cl.children:
+                if c.name != "Clip":
+                    continue
+                b = g(c, "BODY")
+                si = g(b, "SourceId") if b is not None else None
+                if si is not None:
+                    out.add(si.uint())
+    return out
+
+
+def _rebuild_clip_groups(seq: Node, created: List[tuple], report: EzpReport) -> None:
+    """Regenerate `ClipGroupList` from the clips we actually wrote.
+
+    The template's list has one `ClipGroup {Clip{ID,CLASS}, Clip{ID,CLASS}}`
+    per linked video/audio clip pair (179 groups / 358 clip ids in the sample).
+    We blank the clip lists, so keeping those groups leaves 358 dangling
+    references; the template's own clip-less sequence has no `ClipGroupList`
+    node at all.  Groups are rebuilt from `TimelineClip.link_id`: clips with the
+    same non-None link_id are linked in EDIUS.
+    """
+    cg = g(seq, "ClipGroupList")
+    if cg is None:
+        return
+    old_count = len(cg.children)
+
+    buckets: Dict[int, List[Node]] = {}
+    for clip, node in created:
+        lid = getattr(clip, "link_id", None)
+        if lid is None:
+            continue
+        buckets.setdefault(lid, []).append(node)
+
+    def _id_class(clip_node: Node):
+        cid = g(clip_node, "ID")
+        cls = g(clip_node, "CLASS")
+        return cid, cls
+
+    # prototype for one Clip entry inside a group: reuse the template's first one
+    proto_group = cg.children[0] if cg.children else None
+    proto_clip = None
+    if proto_group is not None and proto_group.children:
+        proto_clip = proto_group.children[0]
+
+    new_groups: List[Node] = []
+    for lid, nodes in sorted(buckets.items()):
+        if len(nodes) < 2:
+            continue
+        grp = copy.deepcopy(proto_group)
+        grp.children = []
+        for n in nodes:
+            cid, cls = _id_class(n)
+            if cid is None or cls is None:
+                continue
+            entry = copy.deepcopy(proto_clip) if proto_clip is not None else Node(0x80, "Clip")
+            eid = g(entry, "ID")
+            ecls = g(entry, "CLASS")
+            if eid is not None:
+                eid.value = cid.value
+            if ecls is not None:
+                ecls.value = cls.value
+            grp.children.append(entry)
+        if len(grp.children) >= 2:
+            new_groups.append(grp)
+
+    if new_groups:
+        cg.children = new_groups
+        report.verified.append(
+            f"ClipGroupList rebuilt: {len(new_groups)} link group(s) from the "
+            f"exported clips (template had {old_count} pointing at removed clips)"
+        )
+    else:
+        # nothing linked: drop the node entirely, matching the template's own
+        # clip-less sequence, rather than leaving groups that reference clips
+        # that no longer exist
+        seq.children = [c for c in seq.children if c is not cg]
+        report.verified.append(
+            f"ClipGroupList removed: its {old_count} template group(s) referenced "
+            "removed clips and no exported clip is linked"
+        )
+
+
 def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpReport, doc: TimelineDoc, clip_track_id=None, source_id=None) -> Node:
     c = copy.deepcopy(proto)
     body = g(c, "BODY")
@@ -989,14 +1153,16 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
             raise EzpWriterError("prototype clip has neither Video nor Audio block")
         other.name = "Video" if kind == "video" else "Audio"
         media = other
+    # these three are TAG_BLOB in the template (only the *identity* fields are
+    # TAG_INT64); create replacements with the same type
     start = g(media, "Start")
     if start is None:
-        start = Node(0x70, "Start", bytes(8))
+        start = Node(0x78, "Start", bytes(8))
         media.add(start)
     start.set_uint(pos_in, 8)
     end = g(media, "End")
     if end is None:
-        end = Node(0x70, "End", bytes(4))
+        end = Node(0x78, "End", bytes(4))
         media.add(end)
     _set_q14(start, pos_in)
     _set_q14(end, pos_out)
@@ -1009,7 +1175,7 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
     for field_name, value in (("In", clip.in_frame), ("Duration", clip.duration)):
         fld = g(body, field_name)
         if fld is None:
-            fld = Node(0x70, field_name, bytes(4))
+            fld = Node(0x78, field_name, bytes(4))
             body.add(fld)
         fld.set_uint(value, max(4, len(fld.value)))
 

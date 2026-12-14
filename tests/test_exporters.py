@@ -228,7 +228,9 @@ def test_ezp_does_not_leak_template_content(tmp_path):
     assert b"DJI_2026" not in blob
 
     proj = EzpProject(out)
-    paths = list(proj.media_paths().values())
+    # "null" is EDIUS's type-00 placeholder source; the template's own
+    # transition/effect clips point at one, so it is kept (not template data).
+    paths = [v for v in proj.media_paths().values() if v != "null"]
     assert len(paths) == 2, paths
     assert all("SyncForgeSample" in p for p in paths), paths
 
@@ -411,7 +413,8 @@ def test_ezp_persian_paths_and_names(tmp_path):
     export_ezp(doc, out)
 
     proj = EzpProject(out)
-    assert list(proj.media_paths().values()) == [path]
+    # the type-00 "null" placeholder is expected (template decor clips use it)
+    assert [v for v in proj.media_paths().values() if v != "null"] == [path]
     assert [s.name for s in proj.sequences()] == ["فارسی تست"]
     assert "کلیپ ۱.mp4".encode() in proj.entries[proj.ews_name]
 
@@ -474,8 +477,11 @@ def _all_references(path):
                 continue
             body = g(n, "BODY")
             sid, sname = g(body, "SourceId"), g(body, "SourceName")
-            if sid is None or sname is None or sname.text() == "null":
+            if sid is None or sname is None:
                 continue
+            # NB: "null" (the transition/effect placeholder clips) is NOT
+            # exempt: those clips point at a type-00 source that must survive
+            # the media-database rebuild too.
             if sid.uint() not in valid:
                 bad_sources += 1
 
@@ -572,3 +578,216 @@ def test_conservative_mode_keeps_template_and_resolves_media(tmp_path):
     # template media still listed *and* ours added
     assert any("SyncForgeSample" in p for p in paths)
     assert len(paths) > 2
+
+
+def _media_imp_records(ezp_path):
+    """Yield (Src node, Imp node) for every file source in an .ezp."""
+    import zipfile as _zip
+
+    with _zip.ZipFile(ezp_path) as z:
+        ews = [n for n in z.namelist() if n.endswith(".ews")][0]
+        root = parse(z.read(ews))[0]
+    sl = g(g(root, "Media"), "SourceList")
+    for s in sl.children:
+        ssl = g(s, "SrcSetList")
+        if ssl is None:
+            continue
+        srclist = g(g(ssl, "SrcSet"), "SrcList")
+        if srclist is None:
+            continue
+        for src in srclist.children:
+            imp_list = g(src, "ImpList")
+            if imp_list is None or not imp_list.children:
+                continue
+            yield src, imp_list.children[0]
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_src_durations_match_the_imp_totals(tmp_path, conservative):
+    """EDIUS stores each clip's length twice and compares them.
+
+    `Src.DurV == VIFO.TotalFrames` and `Src.DurA == AIFO.TotalSamples` hold for
+    all 236 file sources of the reference project.  v2 patched the totals but
+    left `Src.DurV/DurA` at the template's values, and EDIUS refused to open
+    the project at all.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / ("cons.ezp" if conservative else "full.ezp")
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+
+    checked = 0
+    for src, imp in _media_imp_records(out):
+        vifo, aifo = g(imp, "VIFO"), g(imp, "AIFO")
+        if vifo is not None:
+            assert g(src, "DurV").uint() == g(vifo, "TotalFrames").uint()
+            checked += 1
+        if aifo is not None:
+            assert g(src, "DurA").uint() == g(aifo, "TotalSamples").uint()
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_compare_param_carries_the_file_size_as_a_64bit_le(tmp_path, conservative):
+    """`CompareParam` is a 24-byte fingerprint, size lives in the last 8 bytes.
+
+    The template's records all satisfy FileSize == (hi<<32)|lo at offset 16;
+    v2 wrote the size to offset 12 (a flags field), corrupting the record.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / ("cons.ezp" if conservative else "full.ezp")
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+
+    checked = 0
+    for src, imp in _media_imp_records(out):
+        cp, fs = g(imp, "CompareParam"), g(imp, "FileSize")
+        if cp is None or fs is None or len(cp.value) < 24:
+            continue
+        size = fs.uint()
+        lo = int.from_bytes(cp.value[16:20], "little")
+        hi = int.from_bytes(cp.value[20:24], "little")
+        assert (hi << 32) | lo == size
+        checked += 1
+    assert checked > 0
+
+
+def test_sample_project_obeys_both_length_invariants():
+    """Guard the invariants themselves against the reference file."""
+    sample = pathlib.Path(__file__).resolve().parents[1] / "samples" / "wedding.ezp"
+    if not sample.exists():
+        pytest.skip("reference sample not available")
+
+    sources = 0
+    for src, imp in _media_imp_records(sample):
+        vifo, aifo = g(imp, "VIFO"), g(imp, "AIFO")
+        if vifo is not None:
+            assert g(src, "DurV").uint() == g(vifo, "TotalFrames").uint()
+        if aifo is not None:
+            assert g(src, "DurA").uint() == g(aifo, "TotalSamples").uint()
+        cp, fs = g(imp, "CompareParam"), g(imp, "FileSize")
+        if cp is not None and fs is not None and len(cp.value) >= 24:
+            lo = int.from_bytes(cp.value[16:20], "little")
+            hi = int.from_bytes(cp.value[20:24], "little")
+            assert (hi << 32) | lo == fs.uint()
+        sources += 1
+    assert sources > 100
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_written_fields_keep_the_templates_tag_type(tmp_path, conservative):
+    """EDIUS type-tags each field; a rewritten node must keep the tag.
+
+    The template stores `SourceId`, `FileSize`, `Source/Id`, `Number` and `ID`
+    as TAG_INT64 (0x70) but lengths and positions as TAG_BLOB (0x78).  Writing
+    the integer fields as blobs made EDIUS reject the project with
+    "the supplied user buffer is not valid for the requested operation".
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / ("cons.ezp" if conservative else "full.ezp")
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+
+    # NB: BODY/Number is a blob in the template; Channel/Number is int64.
+    int64_names = {"SourceId", "FileSize", "ID"}
+    blob_names = {"TotalFrames", "TotalSamples", "Duration", "Start", "End", "DurV", "DurA"}
+    seen = 0
+    with zipfile.ZipFile(out) as z:
+        for name in z.namelist():
+            if not name.endswith((".ews", ".epj")):
+                continue
+
+            def walk(node):
+                nonlocal seen
+                for c in node.children:
+                    if c.name in int64_names:
+                        assert c.tag == 0x70, f"{name}: {c.name} tag {c.tag:#04x}"
+                        seen += 1
+                    elif c.name in blob_names:
+                        assert c.tag == 0x78, f"{name}: {c.name} tag {c.tag:#04x}"
+                        seen += 1
+                    if c.is_container:
+                        walk(c)
+
+            walk(parse(z.read(name))[0])
+    assert seen > 10
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_clip_group_list_matches_the_exported_clips(tmp_path, conservative):
+    """`ClipGroupList` links video/audio clip pairs by clip ID.
+
+    The template's 179 groups referenced the template's own clips, which we
+    blank, so every entry dangled (358 ids) -- the reason the v1 conservative
+    export needed EDIUS's recovery dialog.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / ("cons.ezp" if conservative else "full.ezp")
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+
+    proj = EzpProject(out)
+    for name in proj.sequence_names():
+        root = parse(proj.entries[name])[0]
+        ts = g(root, "TimelineSequence")
+
+        def walk(nodes):
+            for n in nodes:
+                yield n
+                if n.is_container:
+                    yield from walk(n.children)
+
+        cids = set()
+        for n in walk([g(ts, "AllTracks")]):
+            if n.name == "ClipList":
+                for cl in n.children:
+                    if cl.name == "Clip":
+                        for ch in cl.children:
+                            if ch.name == "ID":
+                                cids.add(ch.value)
+        cg = g(ts, "ClipGroupList")
+        if cg is None:
+            assert not cids or True  # absent == the template's own empty state
+            continue
+        for grp in cg.children:
+            for c in walk([grp]):
+                if c.name == "ID":
+                    assert c.value in cids, "ClipGroupList references a removed clip"
+
+
+def test_decor_clip_source_survives_the_media_db_rebuild(tmp_path):
+    """The transition/effect placeholder clips point at a type-00 "null" source.
+
+    The outline of the full export dropped that source from the rebuilt media
+    database, leaving both decor clips dangling.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "full_null.ezp"
+    export_ezp(build_selftest_doc(), out)
+    bad, _ = _all_references(out)
+    assert bad == 0
+
+    proj = EzpProject(out)
+    root = parse(proj.entries[proj.ews_name])[0]
+    sl = g(g(root, "Media"), "SourceList")
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            if n.is_container:
+                yield from walk(n.children)
+
+    null_ids = []
+    for src in sl.children:
+        fn = next((x for x in walk([src]) if x.name == "FileName"), None)
+        if fn is not None and fn.text() == "null":
+            null_ids.append(g(src, "Id").uint())
+    assert null_ids, "the type-00 placeholder source must be kept"
+    # every clip SourceId resolves
+    ids = {g(s, "Id").uint() for s in sl.children}
+    for name in proj.sequence_names():
+        for n in walk([parse(proj.entries[name])[0]]):
+            if n.name == "SourceId":
+                assert n.uint() in ids

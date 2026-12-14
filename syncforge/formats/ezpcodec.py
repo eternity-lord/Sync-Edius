@@ -112,11 +112,19 @@ class Node:
         self.value = text.encode("utf-8")
 
     def set_uint(self, v: int, width: int) -> None:
-        self.tag = TAG_BLOB
+        # EDIUS type-tags its integers: `SourceId`, `FileSize`, `Source/Id`,
+        # `Number` and `ID` are TAG_INT64 (0x70) in the template while the
+        # lengths and positions are TAG_BLOB (0x78).  Overwriting the tag on a
+        # cloned template node produced records the reader rejects
+        # ("user buffer is not valid", 0x800706f8), so keep whichever integer
+        # tag the node already carries.
+        if self.tag not in (TAG_INT64, TAG_BLOB):
+            self.tag = TAG_BLOB
         self.value = int(v).to_bytes(width, "little", signed=False)
 
     def set_sint(self, v: int, width: int) -> None:
-        self.tag = TAG_BLOB
+        if self.tag not in (TAG_INT64, TAG_BLOB):
+            self.tag = TAG_BLOB
         self.value = int(v).to_bytes(width, "little", signed=True)
 
     def set_guid(self, text: str) -> None:
