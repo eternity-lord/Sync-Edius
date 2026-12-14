@@ -6,9 +6,11 @@ tracks written : 2
 clips written  : 4
 
 Verification:
+  [ok] ClipGroupList removed: its 179 template group(s) referenced removed clips and no exported clip is linked
   [ok] every clip's Track/ID resolves to an existing track
   [ok] track content counts: type0=3, type1=0, type2=1, type4=1, type5=1, type6=0, type7=0
   [ok] media database: appended 2 SyncForge source(s)
+  [ok] active timeline sequence repointed at the exported sequence (conservative mode keeps the other template sequences)
   [ok] output re-opened; 480 clip record(s) present, expected 6 (4 timeline + 2 template transition/effect placeholders)
   [ok] all 45 zip entries parse as valid node trees
 
@@ -20,7 +22,4 @@ Assumptions used (must be confirmed in EDIUS):
 
 Warnings:
   [x] template had 3 video tracks, 2 empty one(s) removed
-  [x] template had 3 video tracks, 2 empty one(s) removed
-  [x] template had 4 audio tracks, 3 empty one(s) removed
-  [x] template had 4 audio tracks, 3 empty one(s) removed
   [x] template had 4 audio tracks, 3 empty one(s) removed
