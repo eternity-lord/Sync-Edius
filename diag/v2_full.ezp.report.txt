@@ -1,0 +1,30 @@
+SyncForge EDIUS export report
+============================
+template       : wedding.ezp
+sequence       : SyncForge Self Test
+tracks written : 2
+clips written  : 4
+
+Verification:
+  [ok] every clip's Track/ID resolves to an existing track
+  [ok] track content counts: type0=3, type1=0, type2=1, type4=1, type5=1, type6=0, type7=0
+  [ok] sequence table reduced to the exported sequence
+  [ok] GUI bin window cleared of 415 mirrored template clip(s)
+  [ok] GUI state repointed at the exported sequence (SyncForge Self Test)
+  [ok] bin emptied of 415 template clip(s); folder structure kept
+  [ok] media database rebuilt: 2 file source(s) + 1 template source(s)
+  [ok] MaterialInfo.xml rebuilt for 2 local file(s); the template's manifest of its own media was discarded
+  [ok] output re-opened; 6 clip record(s) present, expected 6 (4 timeline + 2 template transition/effect placeholders)
+  [ok] all 3 zip entries parse as valid node trees
+
+Assumptions used (must be confirmed in EDIUS):
+  [!] project-level VideoInfo/AudioInfo patched in place; no new fields added
+
+Warnings:
+  [x] template had 3 video tracks, 2 empty one(s) removed
+  [x] template had 3 video tracks, 2 empty one(s) removed
+  [x] template had 4 audio tracks, 3 empty one(s) removed
+  [x] template had 4 audio tracks, 3 empty one(s) removed
+  [x] template had 4 audio tracks, 3 empty one(s) removed
+  [x] template carried 42 other sequence(s); removed so the exported project contains only the SyncForge timeline
+  [x] media database: dropped 278 template media entries, kept the sequence references

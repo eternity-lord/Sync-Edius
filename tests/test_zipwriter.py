@@ -97,3 +97,78 @@ def test_ezp_save_keeps_the_container_shape(tmp_path, raw):
     assert z.namelist() == zipfile.ZipFile(io.BytesIO(raw)).namelist()
     assert {i.flag_bits for i in z.infolist()} == {2}
     assert z.testzip() is None
+
+
+# ---------------------------------------------------------------------------
+# identifier width: EDIUS stores Ids and SourceIds with the SAME minimal width
+# ---------------------------------------------------------------------------
+
+
+def test_media_ids_are_read_as_unsigned():
+    """0x80 means 128, never -128.
+
+    Reading `Source/Id` as signed made ids 128..255 come back negative, so
+    `media_paths()` returned keys no clip ever referenced and every clip
+    pointing at the high ids looked dangling.
+    """
+    import zipfile
+
+    from syncforge.formats.ezp import EzpProject, g
+    from syncforge.formats.ezpcodec import parse
+
+    if not SAMPLE.exists():
+        pytest.skip("sample missing")
+    proj = EzpProject(SAMPLE)
+    paths = proj.media_paths()
+    assert all(k > 0 for k in paths), [k for k in paths if k <= 0][:5]
+
+    root = parse(proj.entries[proj.ews_name])[0]
+    for src in g(g(root, "Media"), "SourceList").children:
+        idn = g(src, "Id")
+        if idn is not None:
+            assert idn.uint() > 0
+
+
+def test_source_id_width_matches_the_database():
+    """A clip's SourceId must be written with the width its Source record uses."""
+    import zipfile
+
+    from syncforge.formats.ezp import EzpProject, g
+    from syncforge.formats.ezpcodec import parse
+
+    if not SAMPLE.exists():
+        pytest.skip("sample missing")
+    proj = EzpProject(SAMPLE)
+    root = parse(proj.entries[proj.ews_name])[0]
+    widths = {}
+    for src in g(g(root, "Media"), "SourceList").children:
+        idn = g(src, "Id")
+        if idn is not None:
+            widths[idn.uint()] = len(idn.value)
+    # every width must be the minimal one for its value
+    for value, width in widths.items():
+        assert width == max(1, (value.bit_length() + 7) // 8), (value, width)
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            if n.is_container:
+                yield from walk(n.children)
+
+    checked = 0
+    for name in proj.sequence_names():
+        ts = g(parse(proj.entries[name])[0], "TimelineSequence")
+        if ts is None:
+            continue
+        for n in walk([ts]):
+            if n.name != "Clip":
+                continue
+            body = g(n, "BODY")
+            sid, sname = g(body, "SourceId"), g(body, "SourceName")
+            if sid is None or sname is None or sname.text() == "null":
+                continue
+            expect = widths.get(sid.uint())
+            if expect is not None:
+                assert len(sid.value) == expect, (sname.text(), sid.uint())
+                checked += 1
+    assert checked > 100

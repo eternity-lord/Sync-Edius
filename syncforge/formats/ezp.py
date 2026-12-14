@@ -316,7 +316,9 @@ class EzpProject:
                 # nested: SrcSetList/SrcSet/SrcList/Src/ImpList/Imp/FileName
                 fn = next((x for x in _find_all(src, "FileName")), None)
             if sid is not None and fn is not None and fn.tag == 0x5A:
-                out[sid.sint()] = fn.text()
+                # Ids are unsigned: 0x80 means 128.  Reading them as signed
+                # produced -128, which no clip ever references.
+                out[sid.uint()] = fn.text()
         return out
 
     # -- write ----------------------------------------------------------

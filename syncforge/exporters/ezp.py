@@ -203,6 +203,15 @@ def _prune_other_sequences(
                 keep_node.set_guid(our_guid)
                 sl.children = [keep_node]
 
+    # --- GUI state --------------------------------------------------------
+    # EDIUS restores the window layout from this block, and it holds *copies*
+    # of the bin tree (all 415 clips, with their own ClipId/SourceId) plus the
+    # sequence list of the timeline window.  Leaving it alone while pruning the
+    # project is exactly what made the full export unreadable: the GUI pointed
+    # at sequences and clips that no longer existed.
+    if our_guid:
+        _repair_gui_state(root, our_guid, final_sequence_name, report)
+
     # --- bin tree: keep the folder skeleton, drop every clip --------------
     # The bin holds the template author's clips (their `SourceName`s and
     # `SourceId`s).  Keeping them would leak their filenames into our project
@@ -240,6 +249,61 @@ def _prune_other_sequences(
             "exported project contains only the SyncForge timeline"
         )
 
+
+
+def _repair_gui_state(root: Node, our_guid: str, sequence_name: str, report: EzpReport) -> None:
+    """Point every GUI structure at the one sequence that still exists."""
+    gui = g(root, "GraphicalUserInterface")
+    if gui is None:
+        return
+
+    # (a) project-level "active sequence"
+    pi = g(root, "ProjectInformations")
+    if pi is not None:
+        active = g(pi, "ActiveTimelineSequenceGUID")
+        if active is not None and active.tag == 0x00 and len(active.value) == 16:
+            active.set_guid(our_guid)
+
+    # (b) timeline window: its sequence list and the current sequence
+    tw = g(g(gui, "TimelineWindowInformations"), "TimelineWindow")
+    if tw is not None:
+        sl = g(tw, "SequenceList")
+        if sl is not None:
+            proto = next((c for c in sl.children if c.tag == 0x00 and len(c.value) == 16), None)
+            node = copy.deepcopy(proto) if proto is not None else Node(0x00, "", bytes(16))
+            node.set_guid(our_guid)
+            sl.children = [node]
+        cur = g(tw, "CurrentSequence")
+        if cur is not None and cur.tag == 0x00 and len(cur.value) == 16:
+            cur.set_guid(our_guid)
+
+    # (c) bin window: drop the mirrored clip list and all window state that
+    # refers to clips/folders of the template.
+    bw = g(g(gui, "BinWindowInformations"), "BinWindow")
+    if bw is not None:
+        tree = g(bw, "Tree")
+        if tree is not None:
+            dropped = 0
+            for node in _walk_all(tree):
+                if node.name == "ClipList" and node.children:
+                    dropped += len(node.children)
+                    node.children = []
+            # CurrentClipId / CurrentFolderId point into the template's bin;
+            # an all-zero GUID means "nothing selected" and is always safe.
+            for node in _walk_all(tree):
+                if node.name in ("CurrentClipId",) and node.tag == 0x00:
+                    node.value = bytes(16)
+                elif node.name == "CurrentFolderId" and node.tag == 0x00:
+                    node.value = bytes(16)
+            if dropped:
+                report.verified.append(
+                    f"GUI bin window cleared of {dropped} mirrored template clip(s)"
+                )
+
+    report.verified.append(
+        "GUI state repointed at the exported sequence "
+        f"({sequence_name or our_guid})"
+    )
 
 def _walk_all(node: Node):
     yield node
@@ -284,6 +348,67 @@ def _imp_prototype(src: Node) -> Optional[Node]:
         if g(imp, "FileName") is not None:
             return imp
     return None
+
+
+def _fill_imp(
+    imp: Node,
+    sm,
+    doc: "TimelineDoc",
+    fps: Fraction,
+    report: "EzpReport",
+) -> None:
+    """Point a cloned `Source/…/Imp` record at one SyncForge media file."""
+    i = imp
+    rate_num, rate_den = fps.numerator, fps.denominator
+    fn = g(i, "FileName")
+    if fn is not None:
+        fn.set_text(str(sm.path))
+    lp = g(i, "LongPath")
+    if lp is not None:
+        lp.set_uint(1, 1)
+    # media identity that EDIUS uses to detect "same file" across projects
+    if getattr(sm, "size", 0):
+        fs = g(i, "FileSize")
+        if fs is not None:
+            fs.set_uint(sm.size, max(len(fs.value), _min_bytes(sm.size)))
+        cp = g(i, "CompareParam")
+        if cp is not None and len(cp.value) >= 16:
+            b = bytearray(cp.value)
+            b[12:16] = int(sm.size).to_bytes(4, "little", signed=False)
+            cp.value = bytes(b)
+    mn = g(i, "MatchName")
+    if mn is not None:
+        mn.set_text("SyncForge media importer")
+    # per-source stream description
+    for key, is_video in (("VIFO", True), ("MVIFO", True), ("AIFO", False)):
+        holder = g(i, key)
+        if holder is None:
+            continue
+        target = holder
+        if key == "MVIFO":
+            v = g(holder, "VIFO")
+            if v is not None:
+                target = v
+        fr = g(target, "FrameRate")
+        if fr is not None:
+            n, d = g(fr, "num"), g(fr, "den")
+            if n is not None:
+                _set_int(n, rate_num, report, "FrameRate.num")
+            if d is not None:
+                _set_int(d, rate_den, report, "FrameRate.den")
+        # A 2 h 59.94 clip is 431 568 frames, i.e. 3 bytes are not enough.
+        # `_set_int` widens the field when needed and the width is stored
+        # per node (`len_form`), so a grown field re-serialises correctly.
+        tf = g(target, "TotalFrames")
+        if tf is not None and sm.duration_frames:
+            _set_int(tf, sm.duration_frames, report, "TotalFrames")
+        sr = g(target, "SamplingRate")
+        if sr is not None:
+            _set_int(sr, doc.sample_rate or 48000, report, "SamplingRate")
+        ts = g(target, "TotalSamples")
+        if ts is not None and sm.duration_frames:
+            dur_s = float(sm.duration_frames) / float(fps)
+            _set_int(ts, int(dur_s * (doc.sample_rate or 48000)), report, "TotalSamples")
 
 
 def _rebuild_media_db(
@@ -367,55 +492,7 @@ def _rebuild_media_db(
         imp.children = [copy.deepcopy(proto_imp)]
         i = imp.children[0]
 
-        fn = g(i, "FileName")
-        if fn is not None:
-            fn.set_text(str(sm.path))
-        lp = g(i, "LongPath")
-        if lp is not None:
-            lp.set_uint(1, 1)
-        # media identity that EDIUS uses to detect "same file" across projects
-        if getattr(sm, "size", 0):
-            fs = g(i, "FileSize")
-            if fs is not None:
-                fs.set_uint(sm.size, max(len(fs.value), _min_bytes(sm.size)))
-            cp = g(i, "CompareParam")
-            if cp is not None and len(cp.value) >= 16:
-                b = bytearray(cp.value)
-                b[12:16] = int(sm.size).to_bytes(4, "little", signed=False)
-                cp.value = bytes(b)
-        mn = g(i, "MatchName")
-        if mn is not None:
-            mn.set_text("SyncForge media importer")
-        # per-source stream description
-        for key, is_video in (("VIFO", True), ("MVIFO", True), ("AIFO", False)):
-            holder = g(i, key)
-            if holder is None:
-                continue
-            target = holder
-            if key == "MVIFO":
-                v = g(holder, "VIFO")
-                if v is not None:
-                    target = v
-            fr = g(target, "FrameRate")
-            if fr is not None:
-                n, d = g(fr, "num"), g(fr, "den")
-                if n is not None:
-                    _set_int(n, rate_num, report, "FrameRate.num")
-                if d is not None:
-                    _set_int(d, rate_den, report, "FrameRate.den")
-            # A 2 h 59.94 clip is 431 568 frames, i.e. 3 bytes are not enough.
-            # `_set_int` widens the field when needed and the width is stored
-            # per node (`len_form`), so a grown field re-serialises correctly.
-            tf = g(target, "TotalFrames")
-            if tf is not None and sm.duration_frames:
-                _set_int(tf, sm.duration_frames, report, "TotalFrames")
-            sr = g(target, "SamplingRate")
-            if sr is not None:
-                _set_int(sr, doc.sample_rate or 48000, report, "SamplingRate")
-            ts = g(target, "TotalSamples")
-            if ts is not None and sm.duration_frames:
-                dur_s = float(sm.duration_frames) / float(fps)
-                _set_int(ts, int(dur_s * (doc.sample_rate or 48000)), report, "TotalSamples")
+        _fill_imp(imp.children[0], sm, doc, fps, report)
         out_sources.append(rec)
         added += 1
 
@@ -425,6 +502,56 @@ def _rebuild_media_db(
         f"media database rebuilt: {added} file source(s) + {len(keep)} template source(s)"
     )
 
+
+
+def _append_media_sources(
+    proj: EzpProject,
+    ews: str,
+    doc: TimelineDoc,
+    media_ids: Dict[str, int],
+    report: EzpReport,
+) -> None:
+    """Add our media to the template's database without removing its own.
+
+    This is what conservative mode needs: our clips get real `SourceId`s that
+    resolve, while every template entry stays put so the rest of the project
+    remains self-consistent.  (Shipping the conservative file with new
+    `SourceId`s that were never registered is what made EDIUS report
+    "recovered the file as far as possible".)
+    """
+    if not media_ids:
+        return
+    roots = parse(proj.entries[ews])
+    media = g(roots[0], "Media")
+    sl = g(media, "SourceList") if media is not None else None
+    if sl is None:
+        report.warnings.append("template has no Media/SourceList; media not registered")
+        return
+    proto_src = _source_prototype(sl.children)
+    proto_srcset = _src_prototype(proto_src) if proto_src is not None else None
+    proto_imp = _imp_prototype(proto_srcset) if proto_srcset is not None else None
+    if proto_src is None or proto_srcset is None or proto_imp is None:
+        report.warnings.append("template has no file Source record to clone")
+        return
+
+    by_path = {c.media.path: c.media for t in doc.tracks for c in t.clips}
+    fps = doc.fps or Fraction(60000, 1001)
+    added = 0
+    for path, sid in media_ids.items():
+        sm = by_path.get(path)
+        if sm is None:
+            continue
+        rec = copy.deepcopy(proto_src)
+        _set_int(g(rec, "Id"), sid, report, "Source.Id")
+        src = copy.deepcopy(proto_srcset)
+        g(g(g(rec, "SrcSetList"), "SrcSet"), "SrcList").children = [src]
+        imp_list = g(src, "ImpList")
+        imp_list.children = [copy.deepcopy(proto_imp)]
+        _fill_imp(imp_list.children[0], sm, doc, fps, report)
+        sl.children.append(rec)
+        added += 1
+    proj.entries[ews] = serialise(roots)
+    report.verified.append(f"media database: appended {added} SyncForge source(s)")
 
 def _assign_media_ids(sources: List[Node], doc: TimelineDoc) -> Dict[str, int]:
     """Give every distinct media file a Source Id that clips can point at."""
@@ -614,9 +741,11 @@ def export_ezp(
     proj.entries[best_name] = blob
     _update_sequence_table(proj, ews, best_name, report.sequence or "", report)
     if conservative:
+        _append_media_sources(proj, ews, doc, media_ids, report)
         report.assumptions.append(
-            "conservative mode: template sequences, media database and "
-            "MaterialInfo.xml left untouched; only clip lists were rewritten"
+            "conservative mode: template sequences and MaterialInfo.xml left "
+            "untouched; only clip lists were rewritten and the media database "
+            "was appended to (existing entries kept)"
         )
     else:
         _prune_other_sequences(proj, best_name, report.sequence or "", report)
@@ -842,7 +971,7 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
             )
         else:
             si.set_uint(source_id, max(len(si.value), _min_bytes(source_id)))
-        used_ids[si.sint()] = clip.media.name
+        used_ids[si.uint()] = clip.media.name
 
     # ---- timeline position ------------------------------------------------
     # PROVEN from the sample: the clip's Video/Audio block carries an absolute

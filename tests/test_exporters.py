@@ -439,3 +439,136 @@ def test_make_selftest_with_real_media(tmp_path):
     got = _read_ezp_positions(out / "selftest.ezp")
     assert [n for n, _, _ in got["V1"]] == ["my A.mp4", "my B.mp4", "my A.mp4"]
     assert [n for n, _, _ in got["A1"]] == ["my A.mp4"]
+
+
+# ---------------------------------------------------------------------------
+# referential integrity: EDIUS "recovers" a project with dangling references
+# instead of opening it, so these must stay zero
+# ---------------------------------------------------------------------------
+
+
+def _all_references(path):
+    """(dangling SourceIds, dangling sequence GUIDs) in a written .ezp."""
+    from syncforge.formats.ezpcodec import parse
+
+    proj = EzpProject(path)
+    root = parse(proj.entries[proj.ews_name])[0]
+    valid = set(proj.media_paths())
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            if n.is_container:
+                yield from walk(n.children)
+
+    epjs = {n[:-4].lower() for n in proj.sequence_names()}
+
+    bad_sources = 0
+    for name in proj.sequence_names():
+        tree = parse(proj.entries[name])[0]
+        ts = g(tree, "TimelineSequence")
+        if ts is None:
+            continue
+        for n in walk([ts]):
+            if n.name != "Clip":
+                continue
+            body = g(n, "BODY")
+            sid, sname = g(body, "SourceId"), g(body, "SourceName")
+            if sid is None or sname is None or sname.text() == "null":
+                continue
+            if sid.uint() not in valid:
+                bad_sources += 1
+
+    bad_guids = set()
+    for n in walk([root]):
+        if n.is_container or len(n.value) != 16:
+            continue
+        if n.name not in ("CurrentSequence", "ActiveTimelineSequenceGUID"):
+            continue
+        try:
+            guid = n.guid()
+        except ValueError:
+            continue
+        if guid.startswith("00000000") or guid in epjs:
+            continue
+        bad_guids.add((n.name, guid))
+
+    seq_list = g(g(root, "Timeline"), "SequenceList")
+    if seq_list is not None:
+        for c in seq_list.children:
+            try:
+                guid = c.guid()
+            except ValueError:
+                continue
+            if guid not in epjs:
+                bad_guids.add(("SequenceList", guid))
+    return bad_sources, bad_guids
+
+
+def test_full_export_has_no_dangling_references(tmp_path):
+    """The bug that made EDIUS reject the full export: GUI state left over."""
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "full.ezp"
+    export_ezp(build_selftest_doc(), out)
+    bad_sources, bad_guids = _all_references(out)
+    assert bad_sources == 0
+    assert bad_guids == set()
+
+
+def test_full_export_clears_the_mirrored_gui_bin(tmp_path):
+    """GraphicalUserInterface/BinWindow mirrors the bin; it must be emptied too."""
+    from syncforge.exporters.ezp import export_ezp
+    from syncforge.formats.ezpcodec import parse
+
+    out = tmp_path / "gui.ezp"
+    export_ezp(build_selftest_doc(), out)
+    proj = EzpProject(out)
+    root = parse(proj.entries[proj.ews_name])[0]
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            if n.is_container:
+                yield from walk(n.children)
+
+    bw = g(g(g(root, "GraphicalUserInterface"), "BinWindowInformations"), "BinWindow")
+    assert bw is not None
+    mirrored = 0
+    for n in walk([bw]):
+        if n.name == "ClipList":
+            mirrored += len(n.children)
+    assert mirrored == 0
+
+    # the real bin is empty as well
+    real = 0
+    for n in walk([g(root, "Bin")]):
+        if n.name == "ClipList":
+            real += len(n.children)
+    assert real == 0
+
+
+def test_conservative_mode_keeps_template_and_resolves_media(tmp_path):
+    """Conservative keeps the template intact but must register its media.
+
+    Shipping the conservative file with SourceIds that were never added to the
+    media database is what made EDIUS report "recovered the file as far as
+    possible" rather than opening it.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "cons.ezp"
+    report = export_ezp(build_selftest_doc(), out, conservative=True)
+
+    with zipfile.ZipFile(out) as z:
+        assert len(z.namelist()) == 45  # template untouched
+
+    bad_sources, _ = _all_references(out)
+    assert bad_sources == 0
+    assert any("appended" in v for v in report.verified)
+
+    proj = EzpProject(out)
+    paths = list(proj.media_paths().values())
+    # template media still listed *and* ours added
+    assert any("SyncForgeSample" in p for p in paths)
+    assert len(paths) > 2

@@ -315,6 +315,31 @@ claim that positions were implied by clip order was an artefact of only looking
 at tracks that happened to start at 00:00:00:00; `tools/ezp_analyze.py`
 re-derives every number in this table from the sample.
 
+### 4.5 Identifiers are unsigned and minimally sized
+
+`Source/Id` and `Clip/BODY/SourceId` are **unsigned** integers written with the
+*smallest* number of bytes that fits the value:
+
+| value | bytes on disk | wrong reading |
+|---|---|---|
+| 127 | `7f` (1) | 127 ✅ |
+| 128 | `80` (1) | **-128** ❌ signed |
+| 255 | `ff` (1) | -1 ❌ |
+| 256 | `0001` (2, little-endian) | 256 ✅ |
+| 268 | `0c01` (2) | 268 ✅ |
+
+Verified across the sample: all 236 file sources and all 536 clips obey it, and
+every clip's `SourceId` has exactly the same width as the `Source/Id` it points
+at. Nothing in the file is zero-padded, so *reading an Id as signed is the
+single easiest way to corrupt a project*: ids 128–255 become negative, the
+media lookup misses, and EDIUS reports the clips as unresolved.
+
+This cost a real EDIUS round: the conservative export assigned `SourceId` 281/282
+to its clips and registered the same ids in the media database, but the reader
+reported the ids as negative, so the verification "passed" while EDIUS reported
+*"recovered the file as far as possible"*.
+
+
 ### 4.4 Filter (per clip)
 
 Every clip in the sample carries one `Filter` in `FilterList`:

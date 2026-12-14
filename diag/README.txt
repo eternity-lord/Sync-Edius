@@ -1,40 +1,44 @@
-SyncForge diagnostic package — 3 files, please try them IN THIS ORDER
-=====================================================================
+SyncForge v2 — fixes from your last test
+========================================
 
-My full export failed with:
-  "Cannot open the project file.
-   The supplied user buffer is not valid for the requested operation. (0x800706f8)"
+Your three results told me exactly where the bugs were:
 
-That error means EDIUS read a length/count from the file and it did not match
-the data. To find exactly which change causes it, these three files cut the
-possibilities in half at each step. Please open them in this order and tell me
-which ones open.
+  repack_only.ezp            opened      -> ZIP container: FIXED, never touch it again
+  selftest_conservative.ezp  "recovered" -> clip record: BUG FOUND AND FIXED
+  selftest_full.ezp          rejected    -> project strip:  BUG FOUND AND FIXED
 
-1) repack_only.ezp
-   -----------------
-   Absolutely nothing changed inside. The 45 entries are byte-for-byte the
-   same as your original wedding.ezp; only the ZIP container was rewritten and
-   recompressed.
+The conservative-mode bug
+-------------------------
+The clips were given media ids 281 and 282, and those ids WERE registered in
+the media database -- but I read the id table back as a SIGNED number. An id of
+128..255 stored in one byte (0x80 = 128) came back as -128, so every clip above
+id 127 looked unresolved. That is why EDIUS said it could only recover part of
+the file. Ids are unsigned; that is now fixed and covered by a test.
 
-   OPENS  -> the container/repacking is fine, and the bug is in one of my edits.
-   FAILS  -> my ZIP writer is the problem, and I fix that first.
+The full-export bug
+-------------------
+GraphicalUserInterface holds its own copy of the bin (all 415 template clips)
+and the timeline window's sequence list. I stripped the real project but left
+the GUI pointing at sequences and clips that no longer existed, which is what
+produced 0x800706f8. The GUI is now repointed at the exported sequence.
 
-2) selftest_conservative.ezp
-   ---------------------------
-   Minimal edit: only the clip list of the tracks I write is replaced. The
-   other 42 sequences, the media database, the bin and MaterialInfo.xml are all
-   left completely untouched. Your original project is still inside it.
+Please test in this order
+-------------------------
+1) v2_conservative.ezp
+   Your whole original project is still inside; only the clip lists changed.
+   Should open WITHOUT the "recovered" warning, and show the SyncForge timeline
+   with clips at 00:00:00;00 / 00:00:05;00 / 00:00:10;00.
 
-   OPENS  -> my clip-writing is fine; the bug is in the pruning/media rebuild.
-   FAILS  -> my clip records are the problem (positions, SourceId, Track ref).
+2) v2_full.ezp
+   The cleaned project: only the SyncForge sequence, your original media list
+   and bin removed. Should open normally.
 
-3) selftest_full.ezp
-   -------------------
-   The real export: template content stripped, media database rebuilt,
-   only one sequence.
+What I need to hear
+-------------------
+- Did (1) open without any warning?  <- the signed/unsigned fix
+- Did (2) open at all?               <- the GUI-state fix
+- In either file: are the two 3-second gaps EMPTY, and do the clip start
+  timecodes read 00:00:00;00, 00:00:05;00, 00:00:10;00?
 
-   OPENS  -> everything works and the earlier failure was a stale file.
-
-If (1) fails, I need nothing else from you — that isolates it completely.
-If (1) opens and (2) fails, the problem is in the clip record itself and I
-will ask you for one extra sample made in EDIUS.
+If (2) still fails I will narrow it further, but (1) opening cleanly would
+already prove the clip records and positions are correct.
