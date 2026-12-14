@@ -10,8 +10,19 @@ valid answer, but *which* items were fine matters.
 ## 0. Prepare the files
 
 ```bash
-python tools/make_selftest.py out/      # writes out/selftest.ezp and out/selftest.aaf
+# placeholders only (EDIUS shows the clips offline, still fine for checks 1-6)
+python tools/make_selftest.py out/
+
+# with two real clips on your machine (lengths in frames at 59.94):
+python tools/make_selftest.py out/ \
+    --media-a "D:\media\first.mp4"  --dur-a 5000 \
+    --media-b "D:\media\second.mp4" --dur-b 5000
 ```
+
+`--dur-*` matters: the test clips need in-points at 10 s / 20 s / 60 s, so each
+file must be **longer than 62 seconds**. The exporter refuses to build a
+timeline whose out-point runs past the stated length, rather than silently
+clamping it.
 
 Or from Python:
 

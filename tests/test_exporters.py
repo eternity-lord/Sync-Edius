@@ -414,3 +414,28 @@ def test_ezp_persian_paths_and_names(tmp_path):
     assert list(proj.media_paths().values()) == [path]
     assert [s.name for s in proj.sequences()] == ["فارسی تست"]
     assert "کلیپ ۱.mp4".encode() in proj.entries[proj.ews_name]
+
+
+def test_make_selftest_with_real_media(tmp_path):
+    """--media-a/--dur-a must map clips to the right files, not re-map twice."""
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    out = tmp_path / "cli"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(root / "tools" / "make_selftest.py"),
+            str(out),
+            "--media-a", r"D:\media\my A.mp4", "--dur-a", "4000",
+            "--media-b", r"D:\media\my B.mp4", "--dur-b", "4000",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    got = _read_ezp_positions(out / "selftest.ezp")
+    assert [n for n, _, _ in got["V1"]] == ["my A.mp4", "my B.mp4", "my A.mp4"]
+    assert [n for n, _, _ in got["A1"]] == ["my A.mp4"]
