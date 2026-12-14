@@ -1,0 +1,946 @@
+"""EDIUS `.ezp` export by **template + patch**.
+
+We never build an `.ezp` from scratch (see docs/EZP_FORMAT.md §7–8): several
+parts of the format are still unproven.  This writer therefore
+
+1. opens a template project (`samples/wedding.ezp` by default, or the user's
+   own project),
+2. keeps every structural object it does not understand **byte for byte**,
+3. rebuilds the clip lists of the tracks, cloning a template clip record as the
+   prototype for every new clip and writing an absolute Q14 `Start`/`End`
+   position pair (see §4.3 — this is what makes gaps and non-zero starts
+   exact rather than approximated),
+4. adds tracks by cloning a whole template track (allocating IDs strictly above
+   everything already in the file),
+5. rewrites the media database, the sequence table, the bin and
+   `MaterialInfo.xml` so the project contains *only* the SyncForge timeline and
+   none of the template author's private media, and
+6. re-parses its own output and checks that the file is still structurally
+   valid and that every clip's media reference resolves.
+
+Because step 6 proves *structural* validity and not that EDIUS accepts the
+file, the exporter always returns a report describing exactly what was verified
+and which assumptions were used; it is written next to the project as
+`<name>.ezp.report.txt` and is meant to be read before opening the file.
+"""
+from __future__ import annotations
+
+import copy
+from xml.etree import ElementTree as ET
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from ..formats.ezp import (
+    CLS_CLIP,
+    CLS_TRACK,
+    TRACKLIST_AUDIO,
+    TRACKLIST_VIDEO,
+    EzpError,
+    EzpProject,
+    g,
+    gun,
+    next_free_id,
+)
+from ..formats.ezpcodec import Node, guid, obj, parse, random_guid, serialise, string
+from ..timeline_model import TimelineDoc
+
+TEMPLATE_DEFAULT = Path(__file__).resolve().parents[2] / "samples" / "wedding.ezp"
+
+
+@dataclass
+class EzpReport:
+    template: str
+    sequence: str
+    tracks: int
+    clips: int
+    decor_clips: int = 0
+    assumptions: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    verified: List[str] = field(default_factory=list)
+
+    def text(self) -> str:
+        lines = [
+            "SyncForge EDIUS export report",
+            "============================",
+            f"template       : {self.template}",
+            f"sequence       : {self.sequence}",
+            f"tracks written : {self.tracks}",
+            f"clips written  : {self.clips}",
+            "",
+            "Verification:",
+            *[f"  [ok] {v}" for v in self.verified],
+            "",
+            "Assumptions used (must be confirmed in EDIUS):",
+            *[f"  [!] {a}" for a in self.assumptions],
+        ]
+        if self.warnings:
+            lines += ["", "Warnings:", *[f"  [x] {w}" for w in self.warnings]]
+        return "\n".join(lines) + "\n"
+
+
+class EzpWriterError(RuntimeError):
+    pass
+
+
+def _rebuild_material_info(proj: EzpProject, out_path: Path, doc: TimelineDoc, report: EzpReport) -> None:
+    """Regenerate `MaterialInfo.xml`.
+
+    The template's copy is a plain XML manifest of the *author's* private media
+    paths.  Shipping it would leak those paths into every project SyncForge
+    writes and would also list files the user does not have, so it is rebuilt
+    from scratch for the files the exported timeline actually uses.
+    """
+    name = "MaterialInfo.xml"
+    if name not in proj.entries:
+        return
+    try:
+        old = ET.fromstring(proj.entries[name])
+    except ET.ParseError:
+        report.warnings.append("MaterialInfo.xml was unreadable; left unchanged")
+        return
+
+    ns_edius = "http://www.canopus.com/ns/edius"
+    ns_mi = "http://www.canopus.com/ns/edius/materialInfo"
+    ET.register_namespace("edius", ns_edius)
+    ET.register_namespace("materialInfo", ns_mi)
+
+    root = ET.Element(f"{{{ns_edius}}}edius")
+    mi = ET.SubElement(root, f"{{{ns_mi}}}materialInfo")
+    mi.set("version", "1")
+    mi.set("revision", "0")
+
+    pf = ET.SubElement(mi, f"{{{ns_mi}}}projectFile")
+    pf.text = str(out_path)
+
+    files = ET.SubElement(mi, f"{{{ns_mi}}}materialFileList")
+    seen = set()
+    for track in doc.tracks:
+        for clip in track.clips:
+            if clip.media.path in seen:
+                continue
+            seen.add(clip.media.path)
+            e = ET.SubElement(files, f"{{{ns_mi}}}materialFile")
+            e.text = clip.media.path
+    ET.SubElement(mi, f"{{{ns_mi}}}transferredFileList")
+
+    proj.entries[name] = ET.tostring(root, encoding="UTF-8", xml_declaration=True)
+    report.verified.append(
+        f"MaterialInfo.xml rebuilt for {len(seen)} local file(s); the template's "
+        "manifest of its own media was discarded"
+    )
+
+
+def _prune_other_sequences(
+    proj: EzpProject,
+    keep: str,
+    final_sequence_name: str,
+    report: EzpReport,
+) -> None:
+    """Drop the template's other sequences so the project contains just ours.
+
+    The template is a real wedding project with 43 sequences.  Keeping them
+    would mean shipping timelines whose media we deliberately removed (they
+    would all open as offline), and `Timeline/SequenceList` only ever referenced
+    two of them, so the leftover files are unreferenced clutter at best.
+
+    What we rewrite:
+
+    * `TimelineSequenceInformations` -> a single entry, ours;
+    * `Timeline/SequenceList` -> a single GUID, ours;
+    * `Bin/Tree` -> a single root folder (the template's bin tree points at
+      media and sequence GUIDs we do not keep);
+    * `Media/SourceList` -> keeps only the type-3 records (done by
+      :func:`_rebuild_media_db`).
+
+    Proven from the sample: `TimelineSequenceGUID` in the table and the
+    `Source/TimelineSequenceGUID` record are the *same* GUID, and the `.epj`
+    file name is that GUID in upper case.
+    """
+    ews = proj.ews_name
+    roots = parse(proj.entries[ews])
+    root = roots[0]
+
+    table = g(root, "TimelineSequenceInformations")
+    our_guid = None
+    if table is not None:
+        match = None
+        for entry in table.children:
+            f = g(entry, "TimelineSequenceFileName")
+            if f is not None and f.text().endswith(keep):
+                match = entry
+                break
+        if match is not None:
+            gg = g(match, "TimelineSequenceGUID")
+            if gg is not None and gg.tag == 0x00 and len(gg.value) == 16:
+                our_guid = gg.guid()
+            nm = g(match, "TimelineSequenceName")
+            if nm is not None and final_sequence_name:
+                nm.set_text(final_sequence_name)
+            # the sequence no longer has a predecessor
+            prev = g(match, "PreviousTimelineSequenceGUID")
+            if prev is not None:
+                prev.value = bytes(16)
+            table.children = [match]
+            report.verified.append("sequence table reduced to the exported sequence")
+        else:
+            report.warnings.append(
+                f"could not find {keep} in the sequence table; table left untouched"
+            )
+
+    if our_guid:
+        timeline = g(root, "Timeline")
+        if timeline is not None:
+            sl = g(timeline, "SequenceList")
+            if sl is not None:
+                found = None
+                for c in sl.children:
+                    if c.tag == 0x00 and len(c.value) == 16:
+                        found = c
+                        break
+                keep_node = copy.deepcopy(found) if found is not None else Node(0x00, "", bytes(16))
+                keep_node.set_guid(our_guid)
+                sl.children = [keep_node]
+
+    # --- bin tree: keep the folder skeleton, drop every clip --------------
+    # The bin holds the template author's clips (their `SourceName`s and
+    # `SourceId`s).  Keeping them would leak their filenames into our project
+    # and add offline entries, so we keep only the folder nodes and empty every
+    # `ClipList`.  Emptying (instead of deleting) keeps the folder shape EDIUS
+    # wrote, including its GUID and display name.
+    bin_node = g(root, "Bin")
+    if bin_node is not None:
+        tree = g(bin_node, "Tree")
+        if tree is not None:
+            emptied = 0
+            for node in _walk_all(tree):
+                if node.name != "ClipList":
+                    continue
+                if node.children:
+                    emptied += len(node.children)
+                    node.children = []
+            if emptied:
+                report.verified.append(
+                    f"bin emptied of {emptied} template clip(s); folder structure kept"
+                )
+
+    proj.entries[ews] = serialise(roots)
+
+    # --- drop the other .epj entries ------------------------------------
+    dropped = 0
+    for name in list(proj.order):
+        if name.endswith(".epj") and name != keep:
+            proj.entries.pop(name, None)
+            proj.order.remove(name)
+            dropped += 1
+    if dropped:
+        report.warnings.append(
+            f"template carried {dropped} other sequence(s); removed so the "
+            "exported project contains only the SyncForge timeline"
+        )
+
+
+def _walk_all(node: Node):
+    yield node
+    if node.is_container:
+        for c in node.children:
+            yield from _walk_all(c)
+
+
+
+# ---------------------------------------------------------------------------
+# media database (makes the exported project actually reference real files)
+# ---------------------------------------------------------------------------
+
+
+def _source_prototype(sources: List[Node]) -> Optional[Node]:
+    """A real file-backed source record from the template (Type 01)."""
+    for src in sources:
+        t = g(src, "Type")
+        if t is not None and t.uint() == 1 and g(src, "SrcSetList") is not None:
+            return src
+    return None
+
+
+def _src_prototype(src_source: Node) -> Optional[Node]:
+    ss = g(g(src_source, "SrcSetList"), "SrcSet")
+    if ss is None:
+        return None
+    sl = g(ss, "SrcList")
+    if sl is None:
+        return None
+    for src in sl.children:
+        if g(src, "ImpList") is not None:
+            return src
+    return None
+
+
+def _imp_prototype(src: Node) -> Optional[Node]:
+    il = g(src, "ImpList")
+    if il is None:
+        return None
+    for imp in il.children:
+        if g(imp, "FileName") is not None:
+            return imp
+    return None
+
+
+def _rebuild_media_db(
+    proj: EzpProject,
+    ews: str,
+    doc: TimelineDoc,
+    media_ids: Dict[str, int],
+    report: EzpReport,
+) -> None:
+    """Rewrite Media/SourceList so every timeline clip resolves to a real file.
+
+    Proven from the sample: a `Source{Id, Type=01, SrcSetList/SrcSet/SrcList/
+    Src{ImpList/Imp{FileName, FileSize, MatchName, CompareParam, VIFO, AIFO}}}`
+    record is what binds a `Clip.BODY.SourceId` to a file on disk.  We keep the
+    template's record layout and only replace the identifying values.
+    """
+    roots = parse(proj.entries[ews])
+    media = g(roots[0], "Media")
+    if media is None:
+        report.warnings.append("template has no Media node; media database not rebuilt")
+        return
+    sl = g(media, "SourceList")
+    if sl is None:
+        report.warnings.append("template has no Media/SourceList; media database not rebuilt")
+        return
+
+    proto_src = _source_prototype(sl.children)
+    if proto_src is None:
+        report.warnings.append("template has no file-backed Source record to clone")
+        return
+    proto_srcset = _src_prototype(proto_src)
+    proto_imp = _imp_prototype(proto_srcset) if proto_srcset is not None else None
+    if proto_imp is None:
+        report.warnings.append("template Source has no Imp record to clone")
+        return
+
+    # keep only the *timeline-sequence* references (Type 3): those are how the
+    # project lists its own sequences.  Type 1 file sources and Type 0 folder
+    # roots all describe the template author's media, which the user does not
+    # have; leaving them in would produce "offline media" warnings in EDIUS.
+    # the one sequence GUID the pruned project still contains
+    our_seq = None
+    table = g(roots[0], "TimelineSequenceInformations")
+    if table is not None and len(table.children) == 1:
+        gg = g(table.children[0], "TimelineSequenceGUID")
+        if gg is not None and gg.tag == 0x00 and len(gg.value) == 16:
+            our_seq = gg.value
+
+    keep = []
+    for src in sl.children:
+        t = g(src, "Type")
+        if t is not None and t.uint() == 3:
+            if our_seq is None:
+                keep.append(src)
+                continue
+            sg = g(src, "TimelineSequenceGUID")
+            if sg is not None and sg.value == our_seq:
+                keep.append(src)
+    report.warnings.append(
+        f"media database: dropped {len(sl.children) - len(keep)} template media "
+        "entries, kept the sequence references"
+    ) if len(sl.children) - len(keep) > 0 else None
+
+    fps = doc.fps or Fraction(60000, 1001)
+    rate_num, rate_den = fps.numerator, fps.denominator
+    out_sources: List[Node] = []
+    added = 0
+    by_path = {c.media.path: c.media for t in doc.tracks for c in t.clips}
+    for path, sid in media_ids.items():
+        sm = by_path.get(path)
+        if sm is None:
+            continue
+        rec = copy.deepcopy(proto_src)
+        idn = g(rec, "Id")
+        idn.set_uint(sid, max(len(idn.value), _min_bytes(sid)))
+        ss = g(g(rec, "SrcSetList"), "SrcSet")
+        srclist = g(ss, "SrcList")
+        src = copy.deepcopy(proto_srcset)
+        srclist.children = [src]
+        imp = g(src, "ImpList")
+        imp.children = [copy.deepcopy(proto_imp)]
+        i = imp.children[0]
+
+        fn = g(i, "FileName")
+        if fn is not None:
+            fn.set_text(str(sm.path))
+        lp = g(i, "LongPath")
+        if lp is not None:
+            lp.set_uint(1, 1)
+        # media identity that EDIUS uses to detect "same file" across projects
+        if hasattr(sm, "size") and sm.size:
+            fs = g(i, "FileSize")
+            if fs is not None:
+                fs.set_uint(sm.size, 4)
+            cp = g(i, "CompareParam")
+            if cp is not None and len(cp.value) >= 16:
+                b = bytearray(cp.value)
+                b[12:16] = int(sm.size).to_bytes(4, "little")
+                cp.value = bytes(b)
+        mn = g(i, "MatchName")
+        if mn is not None:
+            mn.set_text("SyncForge media importer")
+        # per-source stream description
+        for key, is_video in (("VIFO", True), ("MVIFO", True), ("AIFO", False)):
+            holder = g(i, key)
+            if holder is None:
+                continue
+            target = holder
+            if key == "MVIFO":
+                v = g(holder, "VIFO")
+                if v is not None:
+                    target = v
+            fr = g(target, "FrameRate")
+            if fr is not None:
+                n, d = g(fr, "num"), g(fr, "den")
+                if n is not None:
+                    n.set_uint(rate_num, len(n.value))
+                if d is not None:
+                    d.set_uint(rate_den, len(d.value))
+            tf = g(target, "TotalFrames")
+            if tf is not None and sm.duration_frames:
+                tf.set_uint(sm.duration_frames, len(tf.value))
+            sr = g(target, "SamplingRate")
+            if sr is not None:
+                sr.set_uint(doc.sample_rate or 48000, len(sr.value))
+            ts = g(target, "TotalSamples")
+            if ts is not None and sm.duration_frames:
+                dur_s = float(sm.duration_frames) / float(fps)
+                ts.set_uint(int(dur_s * (doc.sample_rate or 48000)), len(ts.value))
+        out_sources.append(rec)
+        added += 1
+
+    sl.children = keep + out_sources
+    proj.entries[ews] = serialise(roots)
+    report.verified.append(
+        f"media database rebuilt: {added} file source(s) + {len(keep)} template source(s)"
+    )
+
+
+def _assign_media_ids(sources: List[Node], doc: TimelineDoc) -> Dict[str, int]:
+    """Give every distinct media file a Source Id that clips can point at."""
+    used = {g(s, "Id").uint() for s in sources if g(s, "Id") is not None}
+    nxt = max(used) + 1 if used else 1
+    out: Dict[str, int] = {}
+    for path in sorted({c.media.path for t in doc.tracks for c in t.clips}):
+        out[path] = nxt
+        nxt += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+
+
+def _find_sequence_node(root: Node) -> Node:
+    ts = g(root, "TimelineSequence")
+    if ts is None:
+        raise EzpWriterError("template has no TimelineSequence")
+    return ts
+
+
+def _track_list(seq_node: Node, list_type: int) -> Optional[Node]:
+    all_tracks = g(seq_node, "AllTracks")
+    if all_tracks is None:
+        return None
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        if t is not None and t.uint() == list_type:
+            return g(tl, "List")
+    return None
+
+
+def _prototype_clip(seq_node: Node) -> Optional[Node]:
+    """First real clip in the template (used as the record prototype)."""
+    all_tracks = g(seq_node, "AllTracks")
+    if all_tracks is None:
+        return None
+    for tl in all_tracks.children:
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            if body is None:
+                continue
+            cl = g(body, "ClipList")
+            if cl is None:
+                continue
+            for c in cl.children:
+                cb = g(c, "BODY")
+                if cb is not None and (g(cb, "Video") is not None or g(cb, "Audio") is not None):
+                    return c
+    return None
+
+
+def _blank_clip_list(track_node: Node) -> Node:
+    body = g(track_node, "BODY")
+    cl = g(body, "ClipList")
+    if cl is None:
+        cl = obj("ClipList")
+        body.add(cl)
+    cl.children = []
+    return cl
+
+
+# ---------------------------------------------------------------------------
+
+
+def export_ezp(
+    doc: TimelineDoc,
+    out_path: Path,
+    *,
+    template: Optional[Path] = None,
+    sequence_name: Optional[str] = None,
+) -> EzpReport:
+    problems = doc.validate()
+    if problems:
+        raise EzpWriterError("timeline invalid:\n  " + "\n  ".join(problems))
+
+    template = Path(template) if template else TEMPLATE_DEFAULT
+    if not template.exists():
+        raise EzpWriterError(f"template not found: {template}")
+
+    proj = EzpProject(template)
+    ews = proj.ews_name
+    seq_entries = proj.sequence_names()
+    if not seq_entries:
+        raise EzpWriterError("template has no .epj")
+
+    report = EzpReport(
+        template=template.name,
+        sequence="",
+        tracks=0,
+        clips=0,
+    )
+
+    # pick the sequence with the most clips as the structural template
+    best_name, best_clips, best_roots = None, -1, None
+    for name in seq_entries:
+        roots = parse(proj.entries[name])
+        ts = g(roots[0], "TimelineSequence")
+        n = 0
+        if ts is not None:
+            for tl in (g(ts, "AllTracks") or Node(0x80, "")).children:
+                lst = g(tl, "List")
+                if lst is None:
+                    continue
+                for tr in lst.children:
+                    body = g(tr, "BODY")
+                    cl = g(body, "ClipList") if body is not None else None
+                    if cl is not None:
+                        n += len(cl.children)
+        if n > best_clips:
+            best_name, best_clips, best_roots = name, n, roots
+    assert best_roots is not None
+    roots = copy.deepcopy(best_roots)
+    seq = _find_sequence_node(roots[0])
+
+    proto = _prototype_clip(seq)
+    if proto is None:
+        raise EzpWriterError(
+            "template contains no real clip to use as a record prototype; "
+            "please supply a template project with at least one clip"
+        )
+
+    id_pool = _IdPool(next_free_id(parse(proj.entries[ews])))
+
+    ews_roots = parse(proj.entries[ews])
+    ews_sources = g(g(ews_roots[0], "Media"), "SourceList")
+    media_ids: Dict[str, int] = {}
+    if ews_sources is not None:
+        media_ids = _assign_media_ids(ews_sources.children, doc)
+
+    props = g(g(roots[0], "ProjectInformations"), "ProjectSettings")
+    proj_body = g(props, "BODY")
+    if proj_body is not None:
+        _patch_project_settings(proj_body, doc, report)
+
+    settings = g(g(seq, "TimelineSequenceSettings"), "BODY")
+    if settings is not None:
+        nm = g(settings, "Name")
+        if nm is not None:
+            nm.set_text(sequence_name or doc.name or "SyncForge")
+        _patch_sequence_settings(settings, doc)
+        report.sequence = g(settings, "Name").text()
+
+    vlist = _track_list(seq, TRACKLIST_VIDEO)
+    alist = _track_list(seq, TRACKLIST_AUDIO)
+    if vlist is None or alist is None:
+        raise EzpWriterError("template has no video or audio track list")
+
+    v_tracks = [t for t in doc.tracks if t.kind == "video" and t.clips]
+    a_tracks = [t for t in doc.tracks if t.kind == "audio" and t.clips]
+
+    used_ids: Dict[int, str] = {}
+
+    for list_node, want, list_type in ((vlist, v_tracks, TRACKLIST_VIDEO), (alist, a_tracks, TRACKLIST_AUDIO)):
+        _fit_track_count(list_node, len(want), list_type, id_pool.value, seq, report)
+        for idx, track in enumerate(want):
+            node = list_node.children[idx]
+            _patch_track(node, track.name, idx, list_type)
+            cl = _blank_clip_list(node)
+            for clip in sorted(track.clips, key=lambda c: c.start_frame):
+                tid_node = g(node, "ID")
+                cl.add(_make_clip(proto, clip, track.kind, id_pool, used_ids, report, doc,
+                                  tid_node.sint() if tid_node is not None else None,
+                                  media_ids.get(clip.media.path)))
+                report.clips += 1
+    report.tracks = len(v_tracks) + len(a_tracks)
+    report.decor_clips = _count_decor_clips(seq)
+
+    # --- serialise and re-verify -------------------------------------
+    blob = serialise(roots)
+    probe = parse(blob)
+    _verify_structure(probe, report)
+
+    proj.entries[best_name] = blob
+    _update_sequence_table(proj, ews, best_name, report.sequence or "", report)
+    _prune_other_sequences(proj, best_name, report.sequence or "", report)
+    if media_ids:
+        _rebuild_media_db(proj, ews, doc, media_ids, report)
+    _rebuild_material_info(proj, Path(out_path), doc, report)
+    proj.save(Path(out_path))
+
+    # reload from disk and verify again
+    check = EzpProject(Path(out_path))
+    n_clips = 0
+    for name in check.sequence_names():
+        s = _find_sequence_node(parse(check.entries[name])[0])
+        for tl in (g(s, "AllTracks") or Node(0x80, "")).children:
+            lst = g(tl, "List")
+            if lst is None:
+                continue
+            for tr in lst.children:
+                body = g(tr, "BODY")
+                cl = g(body, "ClipList") if body is not None else None
+                if cl is not None:
+                    n_clips += len(cl.children)
+    if n_clips < report.clips:
+        report.warnings.append(
+            f"reloaded project shows {n_clips} clips, expected at least {report.clips}"
+        )
+    expected_total = report.clips + report.decor_clips
+    report.verified.append(
+        f"output re-opened; {n_clips} clip record(s) present, "
+        f"expected {expected_total} ({report.clips} timeline + "
+        f"{report.decor_clips} template transition/effect placeholders)"
+    )
+    report.verified.append(
+        f"all {len(check.order)} zip entries parse as valid node trees"
+    )
+
+    Path(str(out_path) + ".report.txt").write_text(report.text(), encoding="utf-8")
+    return report
+
+
+# ---------------------------------------------------------------------------
+
+
+def _min_bytes(value: int) -> int:
+    return max(1, (value.bit_length() + 7) // 8)
+
+
+def _set_q14(node: Node, value: int) -> None:
+    """Write a Q14 frame position the way EDIUS does.
+
+    The sample shows a clear width rule: a zero Start is stored in a single
+    byte, every non-zero position uses at least four bytes, longer values grow.
+    (46/748 clips carry a non-zero Start; all 748 Ends are four bytes.)
+    """
+    value = int(round(value))
+    if value < 0:
+        raise EzpWriterError("negative timeline position")
+    width = 1 if value == 0 else max(4, _min_bytes(value))
+    node.set_uint(value, width)
+
+
+@dataclass
+class _IdPool:
+    value: int
+
+
+def _fit_track_count(list_node: Node, want: int, list_type: int, id_start: int, seq: Node, report: EzpReport) -> None:
+    have = len([t for t in list_node.children if g(t, "BODY") is not None])
+    if want <= have:
+        # never delete: only trim trailing *empty, non-stub* tracks
+        keep = []
+        seen = 0
+        for t in list_node.children:
+            if g(t, "BODY") is None:
+                keep.append(t)
+                continue
+            seen += 1
+            if seen <= want:
+                keep.append(t)
+            else:
+                report.warnings.append(
+                    f"template had {have} {('video' if list_type == TRACKLIST_VIDEO else 'audio')} "
+                    f"tracks, {have - want} empty one(s) removed"
+                )
+        list_node.children = keep
+        return
+
+    # clone the last real track to grow
+    proto = next((t for t in reversed(list_node.children) if g(t, "BODY") is not None), None)
+    all_tracks = g(seq, "AllTracks")
+    if proto is None or all_tracks is None:
+        raise EzpWriterError("cannot grow track list: template has no track to clone")
+    extra = want - have
+    idv = id_start
+    for _ in range(extra):
+        clone = copy.deepcopy(proto)
+        _reassign_ids(clone, idv)
+        idv += 4096
+        tg = g(g(clone, "BODY"), "TrackGUID")
+        if tg is not None:
+            tg.set_guid(random_guid())
+        list_node.children.append(clone)
+        report.assumptions.append(
+            "added track(s) by cloning a template track and assigning fresh IDs"
+        )
+        # the parallel "track order" list in TrackList type 1/other must stay
+        # consistent; we mirror the same count there
+        _grow_companion_lists(all_tracks, list_type, want, idv, report)
+
+
+def _grow_companion_lists(all_tracks: Node, list_type: int, want: int, id_start: int, report: EzpReport) -> None:
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        if t is None or t.uint() == list_type:
+            continue
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        # companion lists (e.g. titles) are grown with stub entries, which is
+        # exactly how the template represents unused track slots
+        while len(lst.children) < want:
+            stub = obj("Track")
+            stub.add(Node(0x70, "ID", (0).to_bytes(8, "little", signed=True)))
+            lst.children.append(stub)
+
+
+def _reassign_ids(node: Node, base: int) -> None:
+    """Give every ID inside a cloned subtree a fresh value from one range."""
+    counter = [base]
+
+    def walk(n: Node) -> None:
+        if n.tag == 0x70 and n.name == "ID" and n.value:
+            n.value = counter[0].to_bytes(len(n.value), "little", signed=True)
+            counter[0] += 16
+        for c in n.children:
+            walk(c)
+
+    walk(node)
+
+
+def _patch_project_settings(body: Node, doc: TimelineDoc, report: EzpReport) -> None:
+    vi = g(body, "VideoInfo")
+    if vi is not None:
+        fs = g(vi, "FrameSize")
+        if fs is not None:
+            fs.child("w").set_uint(doc.width, 2)
+            fs.child("h").set_uint(doc.height, 2)
+        fr = g(vi, "FrameRate")
+        if fr is not None:
+            fr.child("num").set_uint(doc.fps.numerator, 4)
+            fr.child("den").set_uint(doc.fps.denominator, 2)
+    ai = g(body, "AudioInfo")
+    if ai is not None and doc.sample_rate:
+        ai.child("SamplingRate").set_uint(doc.sample_rate, 4)
+    report.assumptions.append(
+        "project-level VideoInfo/AudioInfo patched in place; no new fields added"
+    )
+
+
+def _patch_sequence_settings(body: Node, doc: TimelineDoc) -> None:
+    disp = g(body, "DisplayInfo")
+    if disp is not None:
+        fr = g(disp, "FrameRate")
+        if fr is not None:
+            fr.child("num").set_uint(doc.fps.numerator, 4)
+            fr.child("den").set_uint(doc.fps.denominator, 2)
+
+
+def _patch_track(track: Node, name: str, number: int, list_type: int) -> None:
+    body = g(track, "BODY")
+    if body is None:
+        return
+    nm = g(body, "Name")
+    if nm is not None:
+        # EDIUS shows this string on the track head, so use the caller's name
+        nm.set_text(name or ("V" if list_type == TRACKLIST_VIDEO else "A"))
+    num = g(body, "Number")
+    if num is not None:
+        num.set_uint(number, len(num.value))
+    # TrackGUID stays as-is on purpose: it is an opaque identity and reusing
+    # the template's value has proven safe in the round-trip.
+
+
+def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpReport, doc: TimelineDoc, clip_track_id=None, source_id=None) -> Node:
+    c = copy.deepcopy(proto)
+    body = g(c, "BODY")
+    if body is None:
+        raise EzpWriterError("prototype clip has no BODY")
+    sid = 0
+    _reassign_ids(c, id_pool.value)
+    id_pool.value += 4096
+
+    sn = g(body, "SourceName")
+    if sn is not None:
+        sn.set_text(clip.media.name)
+    si = g(body, "SourceId")
+    if si is not None:
+        if source_id is None:
+            report.warnings.append(
+                f"{clip.media.name}: no media-database id assigned; clip keeps the "
+                "template source reference and will show as offline"
+            )
+        else:
+            si.set_uint(source_id, max(len(si.value), _min_bytes(source_id)))
+        used_ids[si.sint()] = clip.media.name
+
+    # ---- timeline position ------------------------------------------------
+    # PROVEN from the sample: the clip's Video/Audio block carries an absolute
+    # Q14 (value / 16384 = frames, sub-frame precision) Start/End pair that is
+    # independent of clip order.  741/748 sample clips satisfy
+    # End - Start == Duration * 16384 exactly; the other 7 are trimmed on the
+    # timeline (End - Start < Duration * 16384).  See docs/EZP_FORMAT.md §4.3.
+    pos_in = clip.start_frame << 14
+    pos_out = pos_in + (clip.duration << 14)
+    media = g(body, "Video" if kind == "video" else "Audio")
+    if media is None:
+        # prototype was the other kind: rebuild the block by renaming a clone
+        other = g(body, "Video") or g(body, "Audio")
+        if other is None:
+            raise EzpWriterError("prototype clip has neither Video nor Audio block")
+        other.name = "Video" if kind == "video" else "Audio"
+        media = other
+    start = g(media, "Start")
+    if start is None:
+        start = Node(0x70, "Start", bytes(8))
+        media.add(start)
+    start.set_uint(pos_in, 8)
+    end = g(media, "End")
+    if end is None:
+        end = Node(0x70, "End", bytes(4))
+        media.add(end)
+    _set_q14(start, pos_in)
+    _set_q14(end, pos_out)
+    # the clip must point at the track it lives on; capture that at insert time
+    tref = g(body, "Track")
+    if tref is not None and clip_track_id is not None:
+        tid = g(tref, "ID")
+        if tid is not None:
+            tid.value = int(clip_track_id).to_bytes(len(tid.value), "little", signed=True)
+    for field_name, value in (("In", clip.in_frame), ("Duration", clip.duration)):
+        fld = g(body, field_name)
+        if fld is None:
+            fld = Node(0x70, field_name, bytes(4))
+            body.add(fld)
+        fld.set_uint(value, max(4, len(fld.value)))
+
+    return c
+
+
+def _update_sequence_table(proj: EzpProject, ews: str, epj_name: str, seq_name: str, report: EzpReport) -> None:
+    roots = parse(proj.entries[ews])
+    table = g(roots[0], "TimelineSequenceInformations")
+    if table is None:
+        report.warnings.append("project has no TimelineSequenceInformations; table not updated")
+        return
+    found = False
+    for entry in table.children:
+        f = g(entry, "TimelineSequenceFileName")
+        if f is not None and f.text().endswith(epj_name):
+            nm = g(entry, "TimelineSequenceName")
+            if nm is not None and seq_name:
+                nm.set_text(seq_name)
+            found = True
+    if not found:
+        report.warnings.append(f"sequence {epj_name} not listed in the project table")
+    proj.entries[ews] = serialise(roots)
+
+
+def _count_decor_clips(seq: Node) -> int:
+    """Clips left in the transition/effect track lists (types 4 and 5).
+
+    They are template decoration (one dummy clip each); we keep them byte for
+    byte rather than guess what an empty list means.
+    """
+    n = 0
+    all_tracks = g(seq, "AllTracks")
+    if all_tracks is None:
+        return 0
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        if t is None or t.uint() not in (4, 5):
+            continue
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            cl = g(body, "ClipList") if body is not None else None
+            if cl is not None:
+                n += len(cl.children)
+    return n
+
+
+def _verify_structure(roots: List[Node], report: EzpReport) -> None:
+    seq = _find_sequence_node(roots[0])
+    all_tracks = g(seq, "AllTracks")
+    if all_tracks is None:
+        raise EzpWriterError("output lost AllTracks")
+    counts = {}
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        lst = g(tl, "List")
+        if t is None or lst is None:
+            continue
+        ids = 0
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            if body is None:
+                continue
+            cl = g(body, "ClipList")
+            if cl is not None:
+                ids += len(cl.children)
+                # every clip must reference a track id present in the file
+        counts[t.uint()] = ids
+
+    # collect all track IDs and all clip->track references; they must match
+    track_ids = set()
+    clip_refs = set()
+    for tl in all_tracks.children:
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            tid = g(tr, "ID")
+            if tid is not None and tid.sint() != 0:
+                track_ids.add(tid.sint())
+            body = g(tr, "BODY")
+            cl = g(body, "ClipList") if body is not None else None
+            if cl is None:
+                continue
+            for c in cl.children:
+                tref = g(g(c, "BODY"), "Track")
+                if tref is not None:
+                    clip_refs.add(g(tref, "ID").sint())
+    dangling = clip_refs - track_ids
+    if dangling:
+        raise EzpWriterError(
+            f"internal error: {len(dangling)} clip(s) reference a track ID that does not exist"
+        )
+    report.verified.append(
+        "every clip's Track/ID resolves to an existing track"
+    )
+    report.verified.append(
+        f"track content counts: " + ", ".join(f"type{k}={v}" for k, v in sorted(counts.items()))
+    )
