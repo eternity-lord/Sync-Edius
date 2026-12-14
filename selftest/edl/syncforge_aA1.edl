@@ -1,0 +1,6 @@
+TITLE: SyncForge Self Test - A1
+FCM: DROP FRAME
+
+001  CAMA     A     C        00:00:10;00 00:00:22;00 00:00:00;00 00:00:12;00
+* FROM CLIP NAME: CAM_A.mp4
+* SOURCE FILE: C:\SyncForgeSample\CAM_A.mp4
