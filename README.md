@@ -51,7 +51,7 @@ filler clips. `tools/ezp_analyze.py` reproduces every number from the sample.
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest     # Windows: .venv\Scripts\pip
-python -m pytest tests -q                            # 26 tests
+python -m pytest tests -q                            # 60 tests
 python tools/ezp_analyze.py                          # re-derive the format facts
 ```
 
@@ -128,7 +128,7 @@ docs/EZP_FORMAT.md        the format specification (verified/inferred/unknown)
 docs/VERIFY_IN_EDIUS.md   the checklist to run in EDIUS 9
 tools/ezp_dump.py         dump any .ezp/.epj as a tree
 tools/ezp_analyze.py      re-derive every format statistic from the sample
-tests/                    26 tests: codec, timecode, all three exporters,
+tests/                    60 tests: codec, timecode, all three exporters,
                           2 h timelines, non-ASCII paths, template-leak guards
 samples/wedding.ezp       the reference sample project
 ```
@@ -183,7 +183,7 @@ EDIUS موقعیت هر کلیپ روی تایم‌لاین را به‌صورت
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest
-python -m pytest tests -q          # ۲۶ تست
+python -m pytest tests -q          # ۶۰ تست
 python tools/ezp_analyze.py        # بازتولید آمار فرمت از نمونه
 ```
 

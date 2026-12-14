@@ -36,6 +36,7 @@ from ..formats.ezp import (
     CLS_CLIP,
     CLS_TRACK,
     TRACKLIST_AUDIO,
+    TRACKLIST_TITLE,
     TRACKLIST_VIDEO,
     EzpError,
     EzpProject,
@@ -132,6 +133,61 @@ def _rebuild_material_info(proj: EzpProject, out_path: Path, doc: TimelineDoc, r
     )
 
 
+def _prune_additional_information(root: Node, keep_guids: set, report: EzpReport) -> None:
+    """Drop DiscBurner bookkeeping entries that name removed sequences.
+
+    `EdiusProjectFile/AdditionalInformations` carries two binary blobs that
+    EDIUS writes when its disc burner touches the project:
+
+    * `DiscBurner_ChangeProjectID` — 43 pairs of (other GUID, sequence GUID);
+    * `DiscBurner_ChangeTempID` — 15 blocks × 43 pairs of (sequence GUID, temp GUID).
+
+    Both are flat arrays of 16-byte GUIDs in little-endian byte order, one
+    pair per sequence, and both keep pointing at the template's 43 sequences
+    even after the project has been reduced to one.  Keeping them would leave
+    42 dangling sequence references in the project file, so we filter every
+    pair whose sequence GUID is no longer present (in conservative mode the
+    sequences remain, so the blobs are left untouched).
+    """
+    ai = g(root, "AdditionalInformations")
+    if ai is None:
+        return
+    import uuid as _uuid
+
+    dropped = 0
+    for entry in ai.children:
+        bd = g(entry, "AdditionalInformationBinaryData")
+        if bd is None or len(bd.value) % 32:
+            continue
+        raw = bd.value
+        pairs = [raw[i:i + 32] for i in range(0, len(raw), 32)]
+        # locate which half of each pair holds the sequence GUID
+        first_hits = second_hits = 0
+        for pr in pairs:
+            a = str(_uuid.UUID(bytes_le=pr[:16]))
+            b = str(_uuid.UUID(bytes_le=pr[16:]))
+            if a in keep_guids:
+                first_hits += 1
+            if b in keep_guids:
+                second_hits += 1
+        if first_hits == second_hits == 0:
+            continue
+        seq_off = 0 if first_hits >= second_hits else 16
+        kept = []
+        for pr in pairs:
+            sid = str(_uuid.UUID(bytes_le=pr[seq_off:seq_off + 16]))
+            if sid in keep_guids:
+                kept.append(pr)
+            else:
+                dropped += 1
+        bd.value = b"".join(kept)
+    if dropped:
+        report.verified.append(
+            f"DiscBurner bookkeeping pruned of {dropped} sequence reference(s) "
+            "to sequences that were removed"
+        )
+
+
 def _prune_other_sequences(
     proj: EzpProject,
     keep: str,
@@ -184,6 +240,8 @@ def _prune_other_sequences(
                 prev.value = bytes(16)
             table.children = [match]
             report.verified.append("sequence table reduced to the exported sequence")
+            if our_guid:
+                _prune_additional_information(root, {our_guid}, report)
         else:
             report.warnings.append(
                 f"could not find {keep} in the sequence table; table left untouched"
@@ -222,16 +280,11 @@ def _prune_other_sequences(
     if bin_node is not None:
         tree = g(bin_node, "Tree")
         if tree is not None:
-            emptied = 0
-            for node in _walk_all(tree):
-                if node.name != "ClipList":
-                    continue
-                if node.children:
-                    emptied += len(node.children)
-                    node.children = []
+            emptied = _strip_clip_lists(tree)
             if emptied:
                 report.verified.append(
-                    f"bin emptied of {emptied} template clip(s); folder structure kept"
+                    f"bin emptied of {emptied} template clip(s); folder structure kept "
+                    "(empty ClipList nodes removed, matching the template's own convention)"
                 )
 
     proj.entries[ews] = serialise(roots)
@@ -307,6 +360,33 @@ def _repoint_active_sequence(root: Node, our_guid: str, report: EzpReport) -> No
     )
 
 
+def _strip_clip_lists(tree: Node) -> int:
+    """Remove every `ClipList` below ``tree``; return the number of clips dropped.
+
+    The template never writes an empty `ClipList`: across its 43 sequences and
+    the project file there are 122 `ClipList` nodes and none is empty — a
+    track with no clips simply has no `ClipList` child (591 track bodies are
+    shaped that way).  Setting `children = []` would therefore leave a shape
+    EDIUS itself never produces.
+    """
+    dropped = 0
+    stack = [tree]
+    while stack:
+        cur = stack.pop()
+        if not cur.is_container:
+            continue
+        keep = []
+        for ch in cur.children:
+            if ch.name == "ClipList":
+                dropped += len(ch.children) if ch.is_container else 0
+                continue
+            keep.append(ch)
+            if ch.is_container:
+                stack.append(ch)
+        cur.children = keep
+    return dropped
+
+
 def _repair_gui_state(root: Node, our_guid: str, sequence_name: str, report: EzpReport) -> None:
     """Point every GUI structure at the one sequence that still exists."""
     gui = g(root, "GraphicalUserInterface")
@@ -339,11 +419,7 @@ def _repair_gui_state(root: Node, our_guid: str, sequence_name: str, report: Ezp
     if bw is not None:
         tree = g(bw, "Tree")
         if tree is not None:
-            dropped = 0
-            for node in _walk_all(tree):
-                if node.name == "ClipList" and node.children:
-                    dropped += len(node.children)
-                    node.children = []
+            dropped = _strip_clip_lists(tree)
             # CurrentClipId / CurrentFolderId point into the template's bin;
             # an all-zero GUID means "nothing selected" and is always safe.
             for node in _walk_all(tree):
@@ -693,12 +769,32 @@ def _track_list(seq_node: Node, list_type: int) -> Optional[Node]:
     return None
 
 
-def _prototype_clip(seq_node: Node) -> Optional[Node]:
-    """First real clip in the template (used as the record prototype)."""
+def _prototype_clip(seq_node: Node, want_kind: Optional[str] = None) -> Optional[Node]:
+    """First real clip in the template (used as the record prototype).
+
+    Video and audio clips are DIFFERENT record shapes, not one shape with a
+    renamed block:
+
+        video: CLASS d22f1626…  Video{Start,End,ThumbPos}
+               FilterList / Deinterlace / FieldInterpolation / FreezeFrame /
+               VideoMixer
+        audio: CLASS fc9e0b54…  Audio{Start,End,AudioChannelSequence,Channels}
+               AudioPan (no filter, no deinterlace, no mixer)
+
+    Using the video record for an audio clip gave EDIUS the wrong CLASS guid,
+    an `Audio` block it does not recognise and video-only fields — reported as
+    "data invalid" (v3 audio clip: CLASS d22f1626…, Audio{…,ThumbPos}).
+    `want_kind` selects which kind of prototype the caller needs.
+    """
     all_tracks = g(seq_node, "AllTracks")
     if all_tracks is None:
         return None
+    best = {}
     for tl in all_tracks.children:
+        t = g(tl, "Type")
+        list_type = t.uint() if t is not None else None
+        if list_type not in (TRACKLIST_VIDEO, TRACKLIST_AUDIO):
+            continue
         lst = g(tl, "List")
         if lst is None:
             continue
@@ -711,9 +807,22 @@ def _prototype_clip(seq_node: Node) -> Optional[Node]:
                 continue
             for c in cl.children:
                 cb = g(c, "BODY")
-                if cb is not None and (g(cb, "Video") is not None or g(cb, "Audio") is not None):
-                    return c
-    return None
+                if cb is None:
+                    continue
+                v, a = g(cb, "Video"), g(cb, "Audio")
+                if v is None and a is None:
+                    continue
+                # the "null" placeholder clip is a degenerate record: prefer
+                # any real, fully-populated clip over it
+                if g(cb, "SourceName") is not None and g(cb, "SourceName").text() == "null":
+                    continue
+                kind = "video" if v is not None and a is None else (
+                    "audio" if a is not None and v is None else "both")
+                if kind not in best:
+                    best[kind] = c
+    if want_kind is not None:
+        return best.get(want_kind) or best.get("both")
+    return best.get("video") or best.get("both") or best.get("audio")
 
 
 def _blank_clip_list(track_node: Node) -> Node:
@@ -788,8 +897,9 @@ def export_ezp(
     roots = copy.deepcopy(best_roots)
     seq = _find_sequence_node(roots[0])
 
-    proto = _prototype_clip(seq)
-    if proto is None:
+    proto_video = _prototype_clip(seq, "video")
+    proto_audio = _prototype_clip(seq, "audio")
+    if proto_video is None and proto_audio is None:
         raise EzpWriterError(
             "template contains no real clip to use as a record prototype; "
             "please supply a template project with at least one clip"
@@ -833,6 +943,19 @@ def export_ezp(
             node = list_node.children[idx]
             _patch_track(node, track.name, idx, list_type)
             cl = _blank_clip_list(node)
+            # video and audio clips are different record shapes; pick the
+            # prototype of the matching kind (fall back to the other only if
+            # the template truly has no clip of that kind)
+            proto = proto_video if track.kind == "video" else proto_audio
+            if proto is None:
+                proto = proto_video or proto_audio
+                report.warnings.append(
+                    f"{track.kind} track {track.name}: template has no {track.kind} "
+                    "clip record to clone; using the other kind's record"
+                )
+            mixers: List[Node] = []
+            vml_node = g(g(node, "BODY"), "VideoMixerList")
+            mixer_proto = vml_node.children[0] if vml_node is not None and vml_node.children else None
             for clip in sorted(track.clips, key=lambda c: c.start_frame):
                 tid_node = g(node, "ID")
                 new_clip = _make_clip(proto, clip, track.kind, id_pool, used_ids, report, doc,
@@ -841,8 +964,20 @@ def export_ezp(
                 cl.add(new_clip)
                 created.append((clip, new_clip))
                 report.clips += 1
+                if track.kind == "video":
+                    # the clip's VideoMixer must be listed in the track's
+                    # VideoMixerList (matched by id and by In/Duration)
+                    mixers.append(_make_video_mixer(new_clip, node, mixer_proto, report))
+            if vml_node is not None:
+                # the template's list described the template's clips; every
+                # entry is stale once the clip list is rewritten
+                vml_node.children = mixers
     report.tracks = len(v_tracks) + len(a_tracks)
     report.decor_clips = _count_decor_clips(seq)
+    # the title (type 1) list mirrors the video track list length, which is
+    # the template's own count once surplus tracks stay in place as empty tracks
+    _fit_title_list(g(seq, "AllTracks"), len(vlist.children), report)
+    _sync_sequence_gui_tracks(roots[0], seq, report)
 
     # The template's ClipGroupList links the *template's* video/audio clip pairs.
     # Those clips are gone, so every entry would dangle.  Rebuild it from the
@@ -861,8 +996,10 @@ def export_ezp(
         _repoint_active_sequence_after_conservative(proj, ews, best_name, report)
         report.assumptions.append(
             "conservative mode: template sequences and MaterialInfo.xml left "
-            "untouched; only clip lists were rewritten and the media database "
-            "was appended to (existing entries kept)"
+            "untouched; the exported sequence's clip lists, track companion "
+            "lists (title/GUI/TrackPatch), table mirror and active-sequence "
+            "pointers were rewritten, and the media database was appended to "
+            "(existing entries kept)"
         )
     else:
         _prune_other_sequences(proj, best_name, report.sequence or "", report)
@@ -956,21 +1093,30 @@ class _IdPool:
 def _fit_track_count(list_node: Node, want: int, list_type: int, id_start: int, seq: Node, report: EzpReport) -> None:
     have = len([t for t in list_node.children if g(t, "BODY") is not None])
     if want <= have:
-        # never delete: only trim trailing *empty, non-stub* tracks
-        keep = []
-        seen = 0
+        # Keep the template's track count.  Cutting tracks out of the list
+        # leaves every parallel structure that indexes tracks (TrackPatch rows,
+        # the title-track list, the GUI track-state lists) pointing past the
+        # end of the list; the template itself never has such a mismatch
+        # (0 of 707 TrackPatch rows in the sample).  It *does* have plenty of
+        # tracks with no clips at all (98/108 video, 392/425 audio) whose BODY
+        # simply has no ClipList / VideoMixerList child, so surplus tracks are
+        # put into exactly that shape instead of being removed.
+        # blank the surplus tracks (count in list order, stub entries excluded)
+        idx = 0
         for t in list_node.children:
-            if g(t, "BODY") is None:
-                keep.append(t)
+            body = g(t, "BODY")
+            if body is None:
                 continue
-            seen += 1
-            if seen <= want:
-                keep.append(t)
-        list_node.children = keep
+            if idx >= want:
+                for child in list(body.children):
+                    if child.name in ("ClipList", "VideoMixerList"):
+                        body.children.remove(child)
+            idx += 1
         if have > want:
-            report.warnings.append(
+            report.verified.append(
                 f"template had {have} {('video' if list_type == TRACKLIST_VIDEO else 'audio')} "
-                f"tracks, {have - want} empty one(s) removed"
+                f"track(s); {have - want} surplus one(s) left in place as empty tracks "
+                "(no ClipList/VideoMixerList, the template's own empty-track shape)"
             )
         return
 
@@ -995,6 +1141,33 @@ def _fit_track_count(list_node: Node, want: int, list_type: int, id_start: int, 
         # the parallel "track order" list in TrackList type 1/other must stay
         # consistent; we mirror the same count there
         _grow_companion_lists(all_tracks, list_type, want, idv, report)
+
+
+def _fit_title_list(all_tracks: Node, want: int, report: EzpReport) -> None:
+    """Mirror the video track count onto the title-track (type 1) list.
+
+    Every one of the 43 sample sequences has exactly as many title records as
+    video tracks — the list is pure stub records (`Track{ID = 0}`, no BODY),
+    one per video track.  The exporter keeps the template's video track
+    count (see `_fit_track_count`), so the title list normally needs no
+    change; this still re-aligns it if a template ever disagrees.
+    """
+    title_list = None
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        if t is not None and t.uint() == TRACKLIST_TITLE:
+            title_list = g(tl, "List")
+            break
+    if title_list is None:
+        return
+    if len(title_list.children) > want:
+        title_list.children = title_list.children[:want]
+    while len(title_list.children) < want:
+        stub = obj("Track")
+        stub.add(Node(0x70, "ID", (0).to_bytes(8, "little", signed=True)))
+        title_list.children.append(stub)
+    if len(title_list.children) != want:
+        report.warnings.append("title track list could not be aligned to the video track count")
 
 
 def _grow_companion_lists(all_tracks: Node, list_type: int, want: int, id_start: int, report: EzpReport) -> None:
@@ -1106,9 +1279,10 @@ def _rebuild_clip_groups(seq: Node, created: List[tuple], report: EzpReport) -> 
     The template's list has one `ClipGroup {Clip{ID,CLASS}, Clip{ID,CLASS}}`
     per linked video/audio clip pair (179 groups / 358 clip ids in the sample).
     We blank the clip lists, so keeping those groups leaves 358 dangling
-    references; the template's own clip-less sequence has no `ClipGroupList`
-    node at all.  Groups are rebuilt from `TimelineClip.link_id`: clips with the
-    same non-None link_id are linked in EDIUS.
+    references; 40 of the template's 43 sequences (those without any linked
+    clip pair) have no `ClipGroupList` node at all.  Groups are rebuilt from
+    `TimelineClip.link_id`: clips with the same non-None link_id are linked
+    in EDIUS.
     """
     cg = g(seq, "ClipGroupList")
     if cg is None:
@@ -1161,14 +1335,75 @@ def _rebuild_clip_groups(seq: Node, created: List[tuple], report: EzpReport) -> 
             f"exported clips (template had {old_count} pointing at removed clips)"
         )
     else:
-        # nothing linked: drop the node entirely, matching the template's own
-        # clip-less sequence, rather than leaving groups that reference clips
-        # that no longer exist
+        # nothing linked: drop the node entirely, matching the 40 template
+        # sequences that have no linked pair (and no ClipGroupList), rather
+        # than leaving groups that reference clips that no longer exist
         seq.children = [c for c in seq.children if c is not cg]
         report.verified.append(
             f"ClipGroupList removed: its {old_count} template group(s) referenced "
             "removed clips and no exported clip is linked"
         )
+
+
+def _make_video_mixer(clip_node: Node, track_node: Node, proto: Optional[Node], report: EzpReport) -> Node:
+    """Mirror a video clip's `VideoMixer` reference in the track's `VideoMixerList`.
+
+    The sample has one `VideoMixerList` entry per video clip; the clip's
+    `BODY/VideoMixer{ID, CLASS}` must name one of them, and the entry repeats
+    the clip's `In`/`Duration` plus the `Track` reference.  437/437 clip
+    references resolve in the sample.  Our v3 clips got fresh ids from
+    `_reassign_ids` while the list still held the template's entries, so every
+    video clip pointed at a mixer that did not exist -> "data invalid".
+    """
+    body = g(clip_node, "BODY")
+    ref = g(body, "VideoMixer") if body is not None else None
+    if proto is not None:
+        m = copy.deepcopy(proto)
+    else:
+        m = obj("VideoMixer")
+        m.add(Node(0x70, "ID", bytes(8)))
+        m.add(Node(0x00, "CLASS", bytes(16)))
+        m.add(obj("BODY"))
+    mb = g(m, "BODY")
+    if mb is None:
+        mb = obj("BODY")
+        m.add(mb)
+
+    # identity == the clip's own VideoMixer reference
+    if ref is not None:
+        mid, mcls = g(m, "ID"), g(m, "CLASS")
+        rid, rcls = g(ref, "ID"), g(ref, "CLASS")
+        if mid is not None and rid is not None:
+            mid.value = rid.value
+        if mcls is not None and rcls is not None:
+            mcls.value = rcls.value
+
+    # In / Duration mirror the clip
+    for fname in ("In", "Duration"):
+        src = g(body, fname) if body is not None else None
+        dst = g(mb, fname)
+        if dst is None and src is not None:
+            dst = Node(0x78, fname, src.value)
+            mb.add(dst)
+        elif dst is not None and src is not None:
+            dst.value = src.value
+
+    # Track reference mirrors the track we put the clip on
+    tref = g(mb, "Track")
+    if tref is not None:
+        tid, tcls = g(tref, "ID"), g(tref, "CLASS")
+        if tid is not None and g(track_node, "ID") is not None:
+            tid.value = g(track_node, "ID").value
+        if tcls is not None and g(track_node, "CLASS") is not None:
+            tcls.value = g(track_node, "CLASS").value
+
+    cc = g(mb, "ClipCount")
+    if cc is None:
+        cc = Node(0x78, "ClipCount", b"\x01")
+        mb.add(cc)
+    else:
+        cc.value = b"\x01"
+    return m
 
 
 def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpReport, doc: TimelineDoc, clip_track_id=None, source_id=None) -> Node:
@@ -1236,6 +1471,19 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
             body.add(fld)
         fld.set_uint(value, max(4, len(fld.value)))
 
+    # an audio clip carries `AudioPan{ID,CLASS,BODY{In?,Duration,KeyFrames}}`;
+    # on all 180 sample audio clips AudioPan.BODY.Duration equals the clip's
+    # Duration (the envelope is as long as the clip).
+    ap = g(body, "AudioPan")
+    if ap is not None:
+        apb = g(ap, "BODY")
+        apd = g(apb, "Duration") if apb is not None else None
+        if apd is not None:
+            apd.value = g(body, "Duration").value
+        apin = g(apb, "In") if apb is not None else None
+        if apin is not None:
+            apin.value = g(body, "In").value
+
     return c
 
 
@@ -1245,6 +1493,18 @@ def _update_sequence_table(proj: EzpProject, ews: str, epj_name: str, seq_name: 
     if table is None:
         report.warnings.append("project has no TimelineSequenceInformations; table not updated")
         return
+    # The table entry embeds a *copy* of the sequence's `TimelineSequenceSettings`
+    # (same ID/CLASS/BODY fields as the .epj).  In every one of the 43 template
+    # sequences the copy is byte-identical to the .epj's own block, so leaving
+    # it stale while rewriting the .epj leaves the project internally
+    # inconsistent.  Mirror the exported sequence's BODY onto the copy.
+    epj_roots = parse(proj.entries[epj_name]) if epj_name in proj.entries else None
+    epj_tss = None
+    if epj_roots is not None:
+        seq_node = _find_sequence_node(epj_roots[0])
+        tss = g(seq_node, "TimelineSequenceSettings")
+        if tss is not None:
+            epj_tss = g(tss, "BODY")
     found = False
     for entry in table.children:
         f = g(entry, "TimelineSequenceFileName")
@@ -1252,6 +1512,13 @@ def _update_sequence_table(proj: EzpProject, ews: str, epj_name: str, seq_name: 
             nm = g(entry, "TimelineSequenceName")
             if nm is not None and seq_name:
                 nm.set_text(seq_name)
+            emb = g(entry, "TimelineSequenceSettings")
+            emb_body = g(emb, "BODY") if emb is not None else None
+            if emb_body is not None and epj_tss is not None:
+                emb_body.children = copy.deepcopy(epj_tss.children)
+                report.verified.append(
+                    "sequence table entry mirror of TimelineSequenceSettings refreshed"
+                )
             found = True
     if not found:
         report.warnings.append(f"sequence {epj_name} not listed in the project table")
@@ -1281,6 +1548,51 @@ def _count_decor_clips(seq: Node) -> int:
             if cl is not None:
                 n += len(cl.children)
     return n
+
+
+def _sync_sequence_gui_tracks(root: Node, seq: Node, report: EzpReport) -> None:
+    """Keep `TimelineSequenceGUI/AllTracks` in step with the real track lists.
+
+    The GUI block holds one display-state record per track (height, expand
+    mode, audio-mixer fader ...) in the same TrackList/Type shape as
+    `TimelineSequence/AllTracks`.  Every template sequence has exactly as many
+    GUI records as real tracks for the video/audio lists, so the GUI lists are
+    re-aligned to the real lengths after the track lists have been rewritten.
+    """
+    gui = g(root, "TimelineSequenceGUI")
+    if gui is None:
+        return
+    real = g(seq, "AllTracks")
+    gui_all = g(gui, "AllTracks")
+    if real is None or gui_all is None:
+        return
+    # the GUI list mirrors the real list *length*, stub track entries included
+    real_counts = {}
+    for tl in real.children:
+        t, lst = g(tl, "Type"), g(tl, "List")
+        if t is not None and lst is not None:
+            real_counts[t.uint()] = len(lst.children)
+    trimmed = 0
+    for tl in gui_all.children:
+        t, lst = g(tl, "Type"), g(tl, "List")
+        if t is None or lst is None:
+            continue
+        want = real_counts.get(t.uint())
+        if want is None:
+            continue
+        if len(lst.children) > want:
+            trimmed += len(lst.children) - want
+            lst.children = lst.children[:want]
+        elif len(lst.children) < want:
+            # grow with copies of the last record
+            proto = lst.children[-1] if lst.children else None
+            while proto is not None and len(lst.children) < want:
+                lst.children.append(copy.deepcopy(proto))
+    if trimmed:
+        report.verified.append(
+            f"TimelineSequenceGUI per-track state trimmed by {trimmed} record(s) "
+            "to match the real track lists"
+        )
 
 
 def _verify_structure(roots: List[Node], report: EzpReport) -> None:
@@ -1332,6 +1644,147 @@ def _verify_structure(roots: List[Node], report: EzpReport) -> None:
     report.verified.append(
         "every clip's Track/ID resolves to an existing track"
     )
+
+    # --- round 4 invariants (all proven against the 43 sample sequences) ---
+    # 1. every video clip's VideoMixer/ID resolves inside the parent track's
+    #    VideoMixerList (437/437 do in the template);
+    # 2. audio clips are audio-shaped: they carry Audio/AudioPan and no
+    #    video-only fields (Video, FilterList, Deinterlace, ...), and the
+    #    AudioPan body duration mirrors the clip duration;
+    # 3. the GUI track state lists mirror the real track list lengths;
+    # 4. the title list mirrors the video track count.
+    mixer_bad = 0
+    audio_bad = 0
+    audio_pan_bad = 0
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        if t is None:
+            continue
+        list_type = t.uint()
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            if body is None:
+                continue
+            cl = g(body, "ClipList")
+            if cl is None:
+                continue
+            vml = g(body, "VideoMixerList")
+            mixer_ids = {g(m, "ID").value for m in vml.children} if vml is not None else set()
+            if vml is not None and len(vml.children) != len(cl.children):
+                mixer_bad += 1
+            for c in cl.children:
+                if c.name != "Clip":
+                    continue
+                cb = g(c, "BODY")
+                if cb is None:
+                    continue
+                if list_type == TRACKLIST_VIDEO:
+                    vm = g(cb, "VideoMixer")
+                    if vm is not None:
+                        vid = g(vm, "ID")
+                        if vid is None or vid.value not in mixer_ids:
+                            mixer_bad += 1
+                if list_type == TRACKLIST_AUDIO and g(cb, "Audio") is not None:
+                    fnames = {x.name for x in cb.children}
+                    if "Video" in fnames or "FilterList" in fnames or "VideoMixer" in fnames:
+                        audio_bad += 1
+                    pan = g(cb, "AudioPan")
+                    dur = g(cb, "Duration")
+                    if pan is None or g(g(pan, "BODY"), "Duration") is None or dur is None \
+                            or g(g(pan, "BODY"), "Duration").value != dur.value:
+                        audio_pan_bad += 1
+    if mixer_bad:
+        raise EzpWriterError(
+            f"internal error: {mixer_bad} video clip(s) have a VideoMixer that does not "
+            "resolve in their track's VideoMixerList"
+        )
+    if audio_bad:
+        raise EzpWriterError(
+            f"internal error: {audio_bad} audio clip(s) carry video-only fields"
+        )
+    if audio_pan_bad:
+        raise EzpWriterError(
+            f"internal error: {audio_pan_bad} audio clip(s) have AudioPan/Duration out of sync"
+        )
+    report.verified.append(
+        "every video clip's VideoMixer/ID resolves in its track's VideoMixerList"
+    )
+    report.verified.append(
+        "audio clips are audio-shaped (Audio + AudioPan, AudioPan/Duration == Duration)"
+    )
+    gui = g(roots[0], "TimelineSequenceGUI")
+    if gui is not None:
+        real_counts = {}
+        for tl in all_tracks.children:
+            t = g(tl, "Type")
+            lst = g(tl, "List")
+            if t is not None and lst is not None:
+                real_counts[t.uint()] = len(lst.children)
+        gui_bad = 0
+        all_gui = g(gui, "AllTracks")
+        if all_gui is not None:
+            for tl in all_gui.children:
+                t = g(tl, "Type")
+                lst = g(tl, "List")
+                if t is None or lst is None:
+                    continue
+                if real_counts.get(t.uint()) != len(lst.children):
+                    gui_bad += 1
+        if gui_bad:
+            raise EzpWriterError(
+                f"internal error: {gui_bad} GUi track-state list(s) do not mirror the "
+                "real track counts"
+            )
+        report.verified.append("GUI track-state lists mirror the real track counts")
+
+    # every TrackPatch row (GUI mixer routing) must index a track that exists:
+    # the template never has a row with TrackNo >= list length (0 of 707).
+    track_list_len = {}
+    for tl in all_tracks.children:
+        t = g(tl, "Type")
+        lst = g(tl, "List")
+        if t is not None and lst is not None:
+            track_list_len[t.uint()] = len(lst.children)
+    if gui is not None:
+        tp = g(gui, "TrackPatch")
+        if tp is not None:
+            bad_rows = 0
+            for sub in ("TrackPatchVideoList", "TrackPatchAudioStereoList",
+                        "TrackPatchAudioMonauralList"):
+                lst = g(tp, sub)
+                if lst is None:
+                    continue
+                for d in lst.children:
+                    tt = g(d, "TrackType")
+                    tn = g(d, "TrackNo")
+                    if tt is None or tn is None:
+                        continue
+                    if tn.uint() >= track_list_len.get(tt.uint(), 0):
+                        bad_rows += 1
+            if bad_rows:
+                raise EzpWriterError(
+                    f"internal error: {bad_rows} TrackPatch row(s) reference a track "
+                    "that does not exist"
+                )
+            report.verified.append(
+                "every TrackPatch route indexes an existing track"
+            )
+
+    # title (type 1) list resolves to the video (type 0) track count, as it
+    # does in all 43 sample sequences
+    if TRACKLIST_TITLE in track_list_len and TRACKLIST_VIDEO in track_list_len:
+        if track_list_len[TRACKLIST_TITLE] != track_list_len[TRACKLIST_VIDEO]:
+            raise EzpWriterError(
+                f"internal error: title list has {track_list_len[TRACKLIST_TITLE]} "
+                f"entry(s) but the video list has {track_list_len[TRACKLIST_VIDEO]}"
+            )
+        report.verified.append(
+            "title (type 1) track list mirrors the video track count"
+        )
+
     report.verified.append(
         f"track content counts: " + ", ".join(f"type{k}={v}" for k, v in sorted(counts.items()))
     )

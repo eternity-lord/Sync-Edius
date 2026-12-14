@@ -820,3 +820,245 @@ def test_conservative_mode_opens_on_the_exported_sequence(tmp_path):
     listed = {c.guid() for c in g(tw, "SequenceList").children}
     assert our in listed
     assert our in {c.guid() for c in g(g(root, "Timeline"), "SequenceList").children}
+
+
+# ---------------------------------------------------------------------------
+# round 4: clip record shapes, mixer lists, track companion structures
+# ---------------------------------------------------------------------------
+
+CLIP_VIDEO_CLASS = "d22f16263c87814ea92c6a4180f2928b"
+CLIP_AUDIO_CLASS = "fc9e0b54945baf40"
+
+
+def _exported_sequence_roots(proj):
+    for name in proj.sequence_names():
+        if "7CE88343" in name.upper():
+            return parse(proj.entries[name])[0]
+    raise AssertionError("exported sequence not found")
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_audio_clips_use_the_audio_record_shape(tmp_path, conservative):
+    """Audio clips must be the audio (12-field) record, not a video clone.
+
+    The template has two distinct clip record shapes: video clips carry
+    `Video`, `FilterList`, `VideoMixer`, ... and audio clips carry `Audio`
+    (with `AudioChannelSequence` + `Channels`) and `AudioPan`.  Cloning the
+    video prototype for audio clips (what rounds 1-3 did) is invalid.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "shape.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+    proj = EzpProject(out)
+    root = _exported_sequence_roots(proj)
+    seq = g(root, "TimelineSequence")
+
+    for tl in g(seq, "AllTracks").children:
+        lt = g(tl, "Type").uint()
+        lst = g(tl, "List")
+        if lt != 2 or lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            cl = g(body, "ClipList") if body is not None else None
+            if cl is None:
+                continue
+            for c in cl.children:
+                if c.name != "Clip":
+                    continue
+                assert g(c, "CLASS").value.hex().startswith(CLIP_AUDIO_CLASS)
+                cb = g(c, "BODY")
+                fnames = {x.name for x in cb.children}
+                assert "Audio" in fnames
+                assert "Video" not in fnames
+                assert "VideoMixer" not in fnames
+                assert "FilterList" not in fnames
+                audio = g(cb, "Audio")
+                assert [x.name for x in audio.children] == [
+                    "Start", "End", "AudioChannelSequence", "Channels",
+                ]
+                assert g(audio, "Channels").children
+                pan = g(cb, "AudioPan")
+                assert pan is not None
+                pan_body = g(pan, "BODY")
+                assert g(pan_body, "Duration").value == g(cb, "Duration").value
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_video_clip_mixers_resolve_in_their_track_list(tmp_path, conservative):
+    """Every clip's `VideoMixer/ID` must exist in the track's `VideoMixerList`.
+
+    The template resolves 437/437 of its own references; the export must do
+    the same, and the list must have one mixer per clip.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "mixers.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+    proj = EzpProject(out)
+    seq = g(_exported_sequence_roots(proj), "TimelineSequence")
+
+    checked = 0
+    for tl in g(seq, "AllTracks").children:
+        if g(tl, "Type").uint() != 0:
+            continue
+        lst = g(tl, "List")
+        if lst is None:
+            continue
+        for tr in lst.children:
+            body = g(tr, "BODY")
+            cl = g(body, "ClipList") if body is not None else None
+            if cl is None:
+                continue
+            vml = g(body, "VideoMixerList")
+            assert vml is not None, "a video clip list needs a VideoMixerList"
+            assert len(vml.children) == len(cl.children)
+            ids = {g(m, "ID").value for m in vml.children}
+            for c in cl.children:
+                if c.name != "Clip":
+                    continue
+                vm = g(g(c, "BODY"), "VideoMixer")
+                assert vm is not None
+                assert g(vm, "ID").value in ids
+                # with one mixer per clip the In/Duration mirror the clip
+                mirror = next(
+                    m for m in vml.children
+                    if g(m, "ID").value == g(vm, "ID").value
+                )
+                mbody = g(mirror, "BODY")
+                assert g(mbody, "In").value == g(g(c, "BODY"), "In").value
+                assert g(mbody, "Duration").value == g(g(c, "BODY"), "Duration").value
+                checked += 1
+    assert checked == 3
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_track_companion_structures_stay_consistent(tmp_path, conservative):
+    """Title list, GUI track list and TrackPatch must all match the real tracks.
+
+    All 43 sample sequences satisfy these (title count == video count; GUI
+    counts mirror the real lists; 0 of 707 TrackPatch rows point past the end
+    of a track list), and the export keeps the template's track count while
+    leaving surplus tracks in the template's own empty-track shape.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "companions.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+    proj = EzpProject(out)
+    root = _exported_sequence_roots(proj)
+    seq = g(root, "TimelineSequence")
+    gui = g(root, "TimelineSequenceGUI")
+
+    real = {}
+    for tl in g(seq, "AllTracks").children:
+        t = g(tl, "Type")
+        lst = g(tl, "List")
+        if t is not None and lst is not None:
+            real[t.uint()] = len(lst.children)
+    assert real[0] == real[1], "title list must mirror the video count (as in the template)"
+
+    for tl in g(gui, "AllTracks").children:
+        t = g(tl, "Type")
+        lst = g(tl, "List")
+        if t is None or lst is None:
+            continue
+        assert len(lst.children) == real.get(t.uint())
+
+    tp = g(gui, "TrackPatch")
+    for sub in ("TrackPatchVideoList", "TrackPatchAudioStereoList",
+                "TrackPatchAudioMonauralList"):
+        lst = g(tp, sub)
+        if lst is None:
+            continue
+        for d in lst.children:
+            tt = g(d, "TrackType").uint()
+            assert g(d, "TrackNo").uint() < real.get(tt, 0)
+
+    # surplus tracks are kept but emptied: BODY without ClipList/VideoMixerList
+    for tl in g(seq, "AllTracks").children:
+        t = g(tl, "Type").uint()
+        if t not in (0, 2):
+            continue
+        for tr in g(tl, "List").children:
+            body = g(tr, "BODY")
+            if body is None:
+                continue
+            cl = g(body, "ClipList")
+            if t == 0 and cl is not None:
+                assert g(body, "VideoMixerList") is not None
+            if t == 0 and cl is None:
+                assert g(body, "VideoMixerList") is None
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_sequence_table_mirror_is_refreshed(tmp_path, conservative):
+    """The table entry embeds a copy of `TimelineSequenceSettings`.
+
+    The template keeps it byte-identical to the `.epj` block; the export must
+    refresh it instead of leaving the template's `Sequence1` name behind.
+    """
+    from syncforge.exporters.ezp import export_ezp
+    from syncforge.formats.ezpcodec import serialise
+
+    out = tmp_path / "mirror.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+    proj = EzpProject(out)
+    root = parse(proj.entries[proj.ews_name])[0]
+
+    entry = None
+    for e in g(root, "TimelineSequenceInformations").children:
+        f = g(e, "TimelineSequenceFileName")
+        if f is not None and "7CE88343" in f.text().upper():
+            entry = e
+            break
+    assert entry is not None
+    emb = g(g(entry, "TimelineSequenceSettings"), "BODY")
+    epj_root = _exported_sequence_roots(proj)
+    real = g(g(epj_root, "TimelineSequence"), "TimelineSequenceSettings")
+    real_body = g(real, "BODY")
+    assert serialise([emb]) == serialise([real_body])
+    assert g(emb, "Name").text() == g(real_body, "Name").text()
+
+
+def test_full_export_prunes_discburner_references(tmp_path):
+    """Removed sequences must not linger in the DiscBurner bookkeeping blobs."""
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "full.ezp"
+    export_ezp(build_selftest_doc(), out)
+    proj = EzpProject(out)
+    root = parse(proj.entries[proj.ews_name])[0]
+    ai = g(root, "AdditionalInformations")
+    if ai is None:
+        return
+    sizes = [
+        len(g(e, "AdditionalInformationBinaryData").value)
+        for e in ai.children
+        if g(e, "AdditionalInformationBinaryData") is not None
+    ]
+    # 43 pairs -> 1 pair in the first blob; 15 blocks x 43 -> 15 blocks x 1
+    assert sizes == [32, 15 * 32], sizes
+
+
+@pytest.mark.parametrize("conservative", [True, False])
+def test_no_empty_clip_lists(tmp_path, conservative):
+    """The template never writes an empty `ClipList`; the export must not either."""
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "clip.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=conservative)
+    with zipfile.ZipFile(out) as z:
+        for name in z.namelist():
+            if not name.endswith((".epj", ".ews")):
+                continue
+            root = parse(z.read(name))[0]
+            stack = [root]
+            while stack:
+                n = stack.pop()
+                if not n.is_container:
+                    continue
+                if n.name == "ClipList":
+                    assert n.children, f"empty ClipList in {name}"
+                stack.extend(n.children)

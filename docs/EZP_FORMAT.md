@@ -438,6 +438,69 @@ as possible" dialog.
 
 ### 4.10 Type-00 "null" sources are referenced by the decor clips
 
+### 4.11 Clip records have two shapes; mixers and track companions hang off them
+
+Round 4 of the EDIUS validation pinned down four structural rules that were
+previously assumed. All counts below come from the 43 sequences of the sample
+project (`samples/wedding.ezp`) — they are the invariants EDIUS itself writes.
+
+**Two clip record shapes.** A `Clip` node is `<ID, CLASS, BODY>`; the CLASS
+tells the shapes apart:
+
+| kind | CLASS (`BODY`'s owner) | BODY fields |
+|---|---|---|
+| video | `d22f1626…` | `SourceName, SourceId, ForeColor, BackColor, CanChangeClipColor, DummyTotalFrames, Video{Start,End,ThumbPos}, In, Duration, Track{ID,CLASS}, Enabled, FilterList, Deinterlace, FieldInterpolation, FieldInterpolation_2, FreezeFrame{Enabled,Type}, VideoMixer{ID,CLASS}` |
+| audio | `fc9e0b54…` | `SourceName, SourceId, ForeColor, BackColor, CanChangeClipColor, DummyTotalFrames, Audio{Start,End,AudioChannelSequence{Start=00,Size=02},Channels{01,02,…}}, In, Duration, Track{ID,CLASS}, Enabled, AudioPan{ID,CLASS,BODY{Duration,KeyFrames}}` |
+
+Audio clips carry `AudioPan` and **no** `Video`/`FilterList`/`VideoMixer`.
+`AudioPan/BODY/Duration` equals the clip's `Duration`, and `Audio/Start..End`
+spans `Duration × 16384` (Q14) like the video `Start/End`. An audio clip built
+by cloning the *video* prototype (what rounds 1–3 did) is invalid.
+
+**`VideoMixerList` lives only on video tracks** (`Track/BODY` of type 0/4) and
+has one mixer per clip, aligned by index: `VideoMixer{ID, CLASS,
+BODY{In, Duration, Track{ID,CLASS}, ClipCount}}`. Every clip's
+`VideoMixer/ID` must resolve in the parent track's list (437/437 in the
+template). Audio tracks have no mixer list.
+
+**Track counts are structural.** Across all 43 sequences:
+
+* the title list (type 1) has **exactly as many entries as the video list**
+  (type 0) — `(2,2)×22, (3,3)×20, (4,4)×1`; every title entry is a stub
+  `Track{ID = 0}` with no `BODY`;
+* `TimelineSequenceGUI/AllTracks/TrackList{Type,List}` mirrors the real list
+  lengths for types 0 (video), 1 (title) and 2 (audio); the per-track GUI
+  records are `Track{ExpandMode, HeightType, RubberbandMode, WaveformMode,
+  AudioMixer{EditMode, Solo, MuteForSolo, Gang, FaderChannel}}`;
+* `TimelineSequenceGUI/TrackPatch` rows (`ChannelNo, TrackType, TrackNo,
+  Connected, Rest`) always satisfy `TrackNo < length(track list of
+  TrackType)` — 707/707 rows in the template;
+* an unused track is **still a track**: the list keeps its entry and the
+  `BODY` simply has no `ClipList` / `VideoMixerList` child (98/108 video
+  tracks and 392/425 audio tracks are shaped that way). Cutting the list
+  itself (to "trim" it to the exported timeline) breaks every companion
+  structure above, so the exporter keeps the template's track count and
+  leaves surplus tracks empty instead.
+
+**The never-empty rule.** There are 122 `ClipList` nodes in the template and
+none is empty; a track with no clips simply has no `ClipList`. The exporter
+therefore removes emptied `ClipList` nodes rather than writing `children = []`.
+
+**Two more mirror invariants.**
+
+* The sequence table entry in `wedding.ews`
+  (`TimelineSequenceInformations/TimelineSequence`) embeds a copy of
+  `TimelineSequenceSettings` (`ID, CLASS, BODY`) that is byte-identical to the
+  `.epj`'s own block. Rewriting only the `.epj` leaves the table stale
+  (`Name` still `Sequence1`), so the exporter mirrors the BODY onto the copy.
+* `AdditionalInformations` holds two DiscBurner bookkeeping blobs:
+  `DiscBurner_ChangeProjectID` = 43 pairs of (other GUID, sequence GUID) and
+  `DiscBurner_ChangeTempID` = 15 blocks × 43 such pairs, all 16-byte GUIDs in
+  little-endian byte order. When sequences are pruned, pairs whose sequence
+  GUID is gone must be filtered out too, or 42 dangling sequence references
+  survive inside the project file.
+
+
 Every template sequence keeps one clip each on the transition (type 4) and
 effect (type 5) tracks; both carry `SourceName = null`, `SourceId = <a type-00
 source with FileName "null">`. A media-database rebuild must keep any source a

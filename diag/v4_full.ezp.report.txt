@@ -6,13 +6,22 @@ tracks written : 2
 clips written  : 4
 
 Verification:
+  [ok] template had 3 video track(s); 2 surplus one(s) left in place as empty tracks (no ClipList/VideoMixerList, the template's own empty-track shape)
+  [ok] template had 4 audio track(s); 3 surplus one(s) left in place as empty tracks (no ClipList/VideoMixerList, the template's own empty-track shape)
   [ok] ClipGroupList removed: its 179 template group(s) referenced removed clips and no exported clip is linked
   [ok] every clip's Track/ID resolves to an existing track
+  [ok] every video clip's VideoMixer/ID resolves in its track's VideoMixerList
+  [ok] audio clips are audio-shaped (Audio + AudioPan, AudioPan/Duration == Duration)
+  [ok] GUI track-state lists mirror the real track counts
+  [ok] every TrackPatch route indexes an existing track
+  [ok] title (type 1) track list mirrors the video track count
   [ok] track content counts: type0=3, type1=0, type2=1, type4=1, type5=1, type6=0, type7=0
+  [ok] sequence table entry mirror of TimelineSequenceSettings refreshed
   [ok] sequence table reduced to the exported sequence
+  [ok] DiscBurner bookkeeping pruned of 672 sequence reference(s) to sequences that were removed
   [ok] GUI bin window cleared of 415 mirrored template clip(s)
   [ok] GUI state repointed at the exported sequence (SyncForge Self Test)
-  [ok] bin emptied of 415 template clip(s); folder structure kept
+  [ok] bin emptied of 415 template clip(s); folder structure kept (empty ClipList nodes removed, matching the template's own convention)
   [ok] media database rebuilt: 2 file source(s) + 2 template source(s)
   [ok] MaterialInfo.xml rebuilt for 2 local file(s); the template's manifest of its own media was discarded
   [ok] output re-opened; 6 clip record(s) present, expected 6 (4 timeline + 2 template transition/effect placeholders)
@@ -22,7 +31,5 @@ Assumptions used (must be confirmed in EDIUS):
   [!] project-level VideoInfo/AudioInfo patched in place; no new fields added
 
 Warnings:
-  [x] template had 3 video tracks, 2 empty one(s) removed
-  [x] template had 4 audio tracks, 3 empty one(s) removed
   [x] template carried 42 other sequence(s); removed so the exported project contains only the SyncForge timeline
   [x] media database: dropped 277 template media entries, kept the sequence references
