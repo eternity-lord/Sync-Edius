@@ -500,7 +500,16 @@ def export_ezp(
     *,
     template: Optional[Path] = None,
     sequence_name: Optional[str] = None,
+    conservative: bool = False,
 ) -> EzpReport:
+    """Write ``doc`` into a copy of ``template``.
+
+    ``conservative=True`` performs the *smallest possible* edit: it rewrites
+    only the clip lists of the tracks it needs and leaves every other byte of
+    the template alone — no sequence pruning, no media-database rebuild, no
+    manifest rewrite.  It is the mode to use when a full export fails to open,
+    because whatever still breaks cannot be caused by the parts it skipped.
+    """
     problems = doc.validate()
     if problems:
         raise EzpWriterError("timeline invalid:\n  " + "\n  ".join(problems))
@@ -604,10 +613,16 @@ def export_ezp(
 
     proj.entries[best_name] = blob
     _update_sequence_table(proj, ews, best_name, report.sequence or "", report)
-    _prune_other_sequences(proj, best_name, report.sequence or "", report)
-    if media_ids:
-        _rebuild_media_db(proj, ews, doc, media_ids, report)
-    _rebuild_material_info(proj, Path(out_path), doc, report)
+    if conservative:
+        report.assumptions.append(
+            "conservative mode: template sequences, media database and "
+            "MaterialInfo.xml left untouched; only clip lists were rewritten"
+        )
+    else:
+        _prune_other_sequences(proj, best_name, report.sequence or "", report)
+        if media_ids:
+            _rebuild_media_db(proj, ews, doc, media_ids, report)
+        _rebuild_material_info(proj, Path(out_path), doc, report)
     proj.save(Path(out_path))
 
     # reload from disk and verify again

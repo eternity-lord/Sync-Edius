@@ -93,6 +93,41 @@ of 6400 is `00 19`.
 
 ---
 
+
+### 2.1 The ZIP container is part of the format
+
+EDIUS refuses a project whose **container** does not match what it expects.
+The first real EDIUS load of an exported file failed with
+
+```
+Cannot open the project file.
+The supplied user buffer is not valid for the requested operation. (0x800706f8)
+```
+
+`0x800706F8` is `ERROR_INVALID_USER_BUFFER`: a length/count read from the file
+did not match the data behind it. Comparing our archive against the sample
+byte-by-byte showed the payloads were identical but the *container* was not:
+
+| property | the sample (EDIUS) | a stock `zipfile` writer |
+|---|---|---|
+| general purpose flag | `0x0002` (deflate, max-compression hint) | `0x0000` |
+| compression level | 9 | 6 |
+| `create_system` | 11 (NTFS) | 11 |
+| `external_attr` | `0x80000000` | `0x60000000` |
+| local extra field | 17-byte `UT` (mtime+atime+ctime) | absent |
+| central-directory extra | **none** | mirrored from local |
+| DOS timestamp | real (all entries equal) | 1980-01-01 |
+
+`zipfile.ZipFile.writestr` cannot set `flag_bits` at all, always uses level 6,
+and merges the local and central extra fields — so `syncforge/formats/zipwriter.py`
+writes the archive by hand. A read→write cycle of the sample now reproduces
+1 831 502 bytes of payload exactly and differs only in 4 large members that
+EDIUS compressed with a zlib variant we cannot reproduce (634 bytes total).
+
+Note this is a *container* property, not a payload one: the node trees were
+already byte-exact (44/44). Both had to be right.
+
+
 ## 3. Project file `wedding.ews`
 
 Top level of the root object `EdiusProjectFile`:

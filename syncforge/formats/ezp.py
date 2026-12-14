@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .ezpcodec import EzpCodecError, Node, blob, guid, obj, parse, random_guid, serialise, uint_blob
+from .zipwriter import ZipEntry, read_ut_times, write_zip
 
 # ---------------------------------------------------------------------------
 # constants observed in the sample (docs/EZP_FORMAT.md §2–4)
@@ -245,10 +246,21 @@ class EzpProject:
         self.source_path = Path(path) if path else None
         self.entries: Dict[str, bytes] = {}
         self.order: List[str] = []
+        # Keep every zip metadata field of the source archive.  This is not
+        # cosmetic: EDIUS writes its own archives with flag_bits=2 (deflate
+        # "maximum" hint + data descriptor), a real DOS timestamp and a UT
+        # extra field, and re-saving a project through a generic zip writer
+        # changes all three.  Preserving them byte-for-byte is the only way to
+        # stay indistinguishable from a file EDIUS itself produced.
+        self.zip_infos: Dict[str, zipfile.ZipInfo] = {}
+        self.zip_ut_times: Dict[str, tuple] = {}
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             for info in z.infolist():
                 self.entries[info.filename] = z.read(info.filename)
                 self.order.append(info.filename)
+                self.zip_infos[info.filename] = info
+        for name, times in read_ut_times(data).items():
+            self.zip_ut_times[name] = times
         self._check()
 
     # -- integrity -------------------------------------------------------
@@ -309,15 +321,32 @@ class EzpProject:
 
     # -- write ----------------------------------------------------------
     def save(self, path: Path, *, keep_zip_date: bool = True) -> None:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for name in self.order:
-                zi = zipfile.ZipInfo(name)
-                zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.create_system = 11
-                zi.external_attr = 0
-                z.writestr(zi, self.entries[name])
-        Path(path).write_bytes(buf.getvalue())
+        """Write the archive in the same zip layout EDIUS itself produces.
+
+        Payload bytes, entry order and per-entry metadata are preserved; only
+        the members whose bytes we changed are re-compressed.  See
+        :mod:`syncforge.formats.zipwriter` for why the stock ``zipfile`` writer
+        is not good enough.
+        """
+        entries = []
+        for name in self.order:
+            info = self.zip_infos.get(name)
+            if info is None:
+                entries.append(ZipEntry(name=name, data=self.entries[name]))
+                continue
+            entries.append(
+                ZipEntry(
+                    name=name,
+                    data=self.entries[name],
+                    date_time=info.date_time if keep_zip_date else (1980, 1, 1, 0, 0, 0),
+                    external_attr=info.external_attr,
+                    internal_attr=info.internal_attr,
+                    create_system=info.create_system,
+                    flag_bits=info.flag_bits or 0x0002,
+                    ut_times=self.zip_ut_times.get(name),
+                )
+            )
+        Path(path).write_bytes(write_zip(entries))
 
 
 # ---------------------------------------------------------------------------
