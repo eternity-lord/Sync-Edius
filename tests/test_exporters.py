@@ -791,3 +791,32 @@ def test_decor_clip_source_survives_the_media_db_rebuild(tmp_path):
         for n in walk([parse(proj.entries[name])[0]]):
             if n.name == "SourceId":
                 assert n.uint() in ids
+
+
+def test_conservative_mode_opens_on_the_exported_sequence(tmp_path):
+    """The template's active sequence/GUI must point at our sequence.
+
+    In conservative mode the template's other sequences still exist, so leaving
+    `ActiveTimelineSequenceGUID` and the timeline window's `CurrentSequence`
+    untouched would make EDIUS open a template timeline instead of ours.
+    """
+    from syncforge.exporters.ezp import export_ezp
+
+    out = tmp_path / "cons.ezp"
+    export_ezp(build_selftest_doc(), out, conservative=True)
+
+    proj = EzpProject(out)
+    root = parse(proj.entries[proj.ews_name])[0]
+    our = None
+    for name in proj.sequence_names():
+        if "7CE88343" in name.upper():
+            our = name[:-4].lower()
+    assert our is not None
+
+    pi = g(root, "ProjectInformations")
+    assert g(pi, "ActiveTimelineSequenceGUID").guid() == our
+    tw = g(g(g(root, "GraphicalUserInterface"), "TimelineWindowInformations"), "TimelineWindow")
+    assert g(tw, "CurrentSequence").guid() == our
+    listed = {c.guid() for c in g(tw, "SequenceList").children}
+    assert our in listed
+    assert our in {c.guid() for c in g(g(root, "Timeline"), "SequenceList").children}

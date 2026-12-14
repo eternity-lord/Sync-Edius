@@ -251,6 +251,62 @@ def _prune_other_sequences(
 
 
 
+def _repoint_active_sequence_after_conservative(
+    proj: EzpProject, ews: str, epj_name: str, report: EzpReport
+) -> None:
+    roots = parse(proj.entries[ews])
+    our_guid = epj_name[:-4].lower()
+    _repoint_active_sequence(roots[0], our_guid, report)
+    proj.entries[ews] = serialise(roots)
+
+
+def _repoint_active_sequence(root: Node, our_guid: str, report: EzpReport) -> None:
+    """Make the exported sequence the one EDIUS shows when the project opens.
+
+    The template's `ActiveTimelineSequenceGUID`, the timeline window's
+    `CurrentSequence` and its `SequenceList` all name *template* sequences.  In
+    conservative mode those sequences still exist, so leaving them alone means
+    EDIUS opens on a template timeline instead of ours.  Only GUID values are
+    touched — nothing else about the project changes.
+    """
+    pi = g(root, "ProjectInformations")
+    if pi is not None:
+        active = g(pi, "ActiveTimelineSequenceGUID")
+        if active is not None and active.tag == 0x00 and len(active.value) == 16:
+            active.set_guid(our_guid)
+
+    def _ensure_listed(seq_list: Node) -> None:
+        proto = next((c for c in seq_list.children if c.tag == 0x00 and len(c.value) == 16), None)
+        have = {c.guid() for c in seq_list.children if c.tag == 0x00 and len(c.value) == 16}
+        if our_guid in have:
+            return
+        node = copy.deepcopy(proto) if proto is not None else Node(0x00, "", bytes(16))
+        node.set_guid(our_guid)
+        seq_list.children.append(node)
+
+    gui = g(root, "GraphicalUserInterface")
+    if gui is not None:
+        tw = g(g(gui, "TimelineWindowInformations"), "TimelineWindow")
+        if tw is not None:
+            cur = g(tw, "CurrentSequence")
+            if cur is not None and cur.tag == 0x00 and len(cur.value) == 16:
+                cur.set_guid(our_guid)
+            sl = g(tw, "SequenceList")
+            if sl is not None:
+                _ensure_listed(sl)
+
+    timeline = g(root, "Timeline")
+    if timeline is not None:
+        sl = g(timeline, "SequenceList")
+        if sl is not None:
+            _ensure_listed(sl)
+
+    report.verified.append(
+        "active timeline sequence repointed at the exported sequence "
+        "(conservative mode keeps the other template sequences)"
+    )
+
+
 def _repair_gui_state(root: Node, our_guid: str, sequence_name: str, report: EzpReport) -> None:
     """Point every GUI structure at the one sequence that still exists."""
     gui = g(root, "GraphicalUserInterface")
@@ -802,6 +858,7 @@ def export_ezp(
     _update_sequence_table(proj, ews, best_name, report.sequence or "", report)
     if conservative:
         _append_media_sources(proj, ews, doc, media_ids, report)
+        _repoint_active_sequence_after_conservative(proj, ews, best_name, report)
         report.assumptions.append(
             "conservative mode: template sequences and MaterialInfo.xml left "
             "untouched; only clip lists were rewritten and the media database "
