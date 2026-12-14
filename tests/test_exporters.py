@@ -279,3 +279,138 @@ def test_export_is_byte_deterministic(tmp_path):
         for n in za.namelist():
             if not n.endswith(".xml"):
                 assert za.read(n) == zb.read(n), n
+
+
+def _read_ezp_positions(path):
+    """track name -> [(source name, start frame float, end frame float)]"""
+    from syncforge.formats.ezpcodec import parse
+
+    proj = EzpProject(path)
+    out = {}
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            if n.is_container:
+                yield from walk(n.children)
+
+    for name in proj.sequence_names():
+        tree = parse(proj.entries[name])[0]
+        ts = g(tree, "TimelineSequence")
+        if ts is None:
+            continue
+        for tl in g(ts, "AllTracks").children:
+            kind = g(tl, "Type")
+            if kind is None or kind.uint() not in (0, 2):
+                continue
+            for tr in g(tl, "List").children:
+                body = g(tr, "BODY")
+                clips = g(body, "ClipList") if body is not None else None
+                tname = g(body, "Name") if body is not None else None
+                if clips is None or tname is None or not clips.children:
+                    continue
+                items = []
+                for c in clips.children:
+                    b = g(c, "BODY")
+                    mp = g(b, "Video") or g(b, "Audio")
+                    items.append(
+                        (
+                            g(b, "SourceName").text(),
+                            int.from_bytes(g(mp, "Start").value, "little") / Q14,
+                            int.from_bytes(g(mp, "End").value, "little") / Q14,
+                        )
+                    )
+                out[tname.text()] = items
+    return out
+
+
+def test_ezp_more_tracks_than_template(tmp_path):
+    """The real use case: more cameras than the template happens to have."""
+    from syncforge.exporters.ezp import export_ezp
+
+    fps = Fraction(60000, 1001)
+    doc = TimelineDoc(name="ManyCams", fps=fps)
+    for i in range(1, 7):  # template only has 3 video tracks
+        media = SourceMedia(
+            path=rf"C:\media\CAM{i}.mp4", name=f"CAM{i}.mp4", duration_frames=20000, fps=fps, size=1000 * i
+        )
+        tr = doc.add_track(f"V{i}", "video")
+        tr.clips.append(TimelineClip(media=media, start_frame=i * 100, in_frame=50, duration=300))
+    for i in range(1, 4):
+        media = SourceMedia(
+            path=rf"C:\media\MIX{i}.wav", name=f"MIX{i}.wav", duration_frames=20000, fps=fps, size=500 * i
+        )
+        tr = doc.add_track(f"A{i}", "audio")
+        tr.clips.append(TimelineClip(media=media, start_frame=0, duration=2000, audio_only=True))
+
+    assert doc.validate() == []
+    out = tmp_path / "many.ezp"
+    export_ezp(doc, out)
+
+    got = _read_ezp_positions(out)
+    assert len(got) == 9
+    for i in range(1, 7):
+        assert got[f"V{i}"] == [(f"CAM{i}.mp4", 100.0 * i, 100.0 * i + 300)]
+    for i in range(1, 4):
+        assert got[f"A{i}"] == [(f"MIX{i}.wav", 0.0, 2000.0)]
+
+
+def test_ezp_two_hour_timeline_exceeds_32bit(tmp_path):
+    """2 h at 59.94 = 431 568 frames; Q14 pushes it past 32 bits (5 bytes)."""
+    from syncforge.exporters.ezp import export_ezp
+
+    fps = Fraction(60000, 1001)
+    two_hours = int(2 * 3600 * (60000 / 1001))
+    assert (two_hours << 14) >> 32  # precondition: really needs 5 bytes
+
+    doc = TimelineDoc(name="TwoHours", fps=fps)
+    media = SourceMedia(
+        path=r"C:\media\LONG.mp4", name="LONG.mp4", duration_frames=two_hours + 1000, fps=fps, size=999
+    )
+    tr = doc.add_track("V1", "video")
+    tr.clips.append(TimelineClip(media=media, start_frame=0, duration=600))
+    tr.clips.append(TimelineClip(media=media, start_frame=two_hours - 600, duration=600))
+
+    out = tmp_path / "2h.ezp"
+    report = export_ezp(doc, out)
+    got = _read_ezp_positions(out)
+    assert got["V1"][1][1] == two_hours - 600
+    assert got["V1"][1][2] == two_hours
+    # widening a field must be disclosed, never silent
+    assert any("widened" in a for a in report.assumptions)
+
+
+def test_ezp_24fps_project(tmp_path):
+    """A non-59.94 project must round-trip at its own frame rate."""
+    from syncforge.exporters.ezp import export_ezp
+
+    fps = Fraction(25)
+    doc = TimelineDoc(name="Pal25", fps=fps, sample_rate=48000)
+    media = SourceMedia(path=r"C:\m\PAL.mp4", name="PAL.mp4", duration_frames=5000, fps=fps, size=42)
+    tr = doc.add_track("V1", "video")
+    tr.clips.append(TimelineClip(media=media, start_frame=0, in_frame=100, duration=25))
+    tr.clips.append(TimelineClip(media=media, start_frame=100, in_frame=200, duration=25))
+    out = tmp_path / "pal.ezp"
+    export_ezp(doc, out)
+    got = _read_ezp_positions(out)
+    assert got["V1"] == [("PAL.mp4", 0.0, 25.0), ("PAL.mp4", 100.0, 125.0)]
+
+
+def test_ezp_persian_paths_and_names(tmp_path):
+    """Windows media paths and sequence names are frequently non-ASCII."""
+    from syncforge.exporters.ezp import export_ezp
+
+    fps = Fraction(60000, 1001)
+    path = "E:\\محمد امین فضلی\\کلیپ ۱.mp4"
+    doc = TimelineDoc(name="فارسی تست", fps=fps)
+    media = SourceMedia(path=path, name="کلیپ ۱.mp4", duration_frames=5000, fps=fps, size=1234)
+    tr = doc.add_track("V1", "video")
+    tr.clips.append(TimelineClip(media=media, start_frame=0, in_frame=10, duration=100))
+
+    out = tmp_path / "fa.ezp"
+    export_ezp(doc, out)
+
+    proj = EzpProject(out)
+    assert list(proj.media_paths().values()) == [path]
+    assert [s.name for s in proj.sequences()] == ["فارسی تست"]
+    assert "کلیپ ۱.mp4".encode() in proj.entries[proj.ews_name]

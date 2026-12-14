@@ -374,14 +374,14 @@ def _rebuild_media_db(
         if lp is not None:
             lp.set_uint(1, 1)
         # media identity that EDIUS uses to detect "same file" across projects
-        if hasattr(sm, "size") and sm.size:
+        if getattr(sm, "size", 0):
             fs = g(i, "FileSize")
             if fs is not None:
-                fs.set_uint(sm.size, 4)
+                fs.set_uint(sm.size, max(len(fs.value), _min_bytes(sm.size)))
             cp = g(i, "CompareParam")
             if cp is not None and len(cp.value) >= 16:
                 b = bytearray(cp.value)
-                b[12:16] = int(sm.size).to_bytes(4, "little")
+                b[12:16] = int(sm.size).to_bytes(4, "little", signed=False)
                 cp.value = bytes(b)
         mn = g(i, "MatchName")
         if mn is not None:
@@ -400,19 +400,22 @@ def _rebuild_media_db(
             if fr is not None:
                 n, d = g(fr, "num"), g(fr, "den")
                 if n is not None:
-                    n.set_uint(rate_num, len(n.value))
+                    _set_int(n, rate_num, report, "FrameRate.num")
                 if d is not None:
-                    d.set_uint(rate_den, len(d.value))
+                    _set_int(d, rate_den, report, "FrameRate.den")
+            # A 2 h 59.94 clip is 431 568 frames, i.e. 3 bytes are not enough.
+            # `_set_int` widens the field when needed and the width is stored
+            # per node (`len_form`), so a grown field re-serialises correctly.
             tf = g(target, "TotalFrames")
             if tf is not None and sm.duration_frames:
-                tf.set_uint(sm.duration_frames, len(tf.value))
+                _set_int(tf, sm.duration_frames, report, "TotalFrames")
             sr = g(target, "SamplingRate")
             if sr is not None:
-                sr.set_uint(doc.sample_rate or 48000, len(sr.value))
+                _set_int(sr, doc.sample_rate or 48000, report, "SamplingRate")
             ts = g(target, "TotalSamples")
             if ts is not None and sm.duration_frames:
                 dur_s = float(sm.duration_frames) / float(fps)
-                ts.set_uint(int(dur_s * (doc.sample_rate or 48000)), len(ts.value))
+                _set_int(ts, int(dur_s * (doc.sample_rate or 48000)), report, "TotalSamples")
         out_sources.append(rec)
         added += 1
 
@@ -640,6 +643,27 @@ def export_ezp(
 
 
 # ---------------------------------------------------------------------------
+
+
+
+def _set_int(node: Node, value: int, report: EzpReport, what: str) -> None:
+    """Write an integer, widening the field when the template's width is too small.
+
+    Lengths in this format are stored per node, so widening a field is a
+    supported operation; silently truncating (the alternative) would corrupt
+    long media.  Every widening is reported so the user knows the file deviates
+    from the template's own field widths.
+    """
+    value = int(value)
+    if value < 0:
+        raise EzpWriterError(f"{what}: negative value {value}")
+    need = max(len(node.value), _min_bytes(value)) if value else len(node.value) or 1
+    if need > len(node.value):
+        report.assumptions.append(
+            f"{what}: template used {len(node.value)} byte(s) but {value} needs "
+            f"{need}; field widened (lengths are per-node in this format)"
+        )
+    node.set_uint(value, need)
 
 
 def _min_bytes(value: int) -> int:
