@@ -7,3 +7,4 @@ dist/
 *.spec
 .release/
 out/
+.pytest_cache/
