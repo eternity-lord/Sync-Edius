@@ -16,8 +16,10 @@ EDIUS EZP project. It does not perform syncing itself.
 - It preserves the original paths and may require relinking. It uses the sample
   project as a template, so template project metadata may remain. Do not share
   output without reviewing that metadata.
-- The user's single example was tested in EDIUS, but arbitrary input and the
-  executable itself have not been validated on Windows. Use disposable copies.
+- The converter has been compared against two user-provided PluralEyes projects;
+  their EZP outputs were reported to open in EDIUS. The refreshed animated GUI
+  still needs a manual launch check on Windows, and arbitrary XMLs are not
+  validated. Check media relinking, audio routing and trims before production.
 
 ## Build on Windows
 
@@ -27,8 +29,15 @@ Install Python 3.11 (including Tcl/Tk) and Git, then in PowerShell:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install pyinstaller
-pyinstaller --noconfirm --clean --onefile --windowed --name SyncForge --add-data "samples/wedding.ezp;samples" app.py
+pyinstaller --noconfirm --clean --onefile --windowed --name SyncForge `
+  --icon assets/syncforge.ico `
+  --add-data "samples/wedding.ezp;samples" `
+  --add-data "assets/mamad-logo-small.png;assets" `
+  --add-data "assets/mamad-logo-splash.gif;assets" `
+  --add-data "assets/brand-pluraleeyes.png;assets" `
+  --add-data "assets/brand-edius.png;assets" `
+  app.py
 ```
 
 The file is `dist\SyncForge.exe`. GitHub Actions also builds it on Windows and
-uploads an artifact named `SyncForge-Windows` when the workflow can run.
+publishes the new executable to the beta release when the workflow can run.

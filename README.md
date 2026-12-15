@@ -2,13 +2,9 @@
 
 **English** · [فارسی](#فارسی)
 
-Multi-camera sync for **EDIUS 9** on Windows 10/11 — audio-waveform syncing and
-timeline export, built for ordinary laptops (no GPU, ~2 GB RAM for 2-hour clips).
+A Windows desktop utility for converting PluralEyes XML timelines into **EDIUS 9** `.ezp` projects. SyncForge preserves the positions and gaps already created by PluralEyes; it does not perform new audio synchronization.
 
-> **Phase 1 status:** format analysis + exporters. The sync engine, UI and
-> packaging arrive in phases 2–5 (see [Roadmap](#roadmap)).
-> The `.ezp` writer is *template + patch* and self-verifies, but has **not yet
-> been opened in EDIUS by us** — see [docs/VERIFY_IN_EDIUS.md](docs/VERIFY_IN_EDIUS.md).
+> **Beta status:** The PluralEyes-to-EDIUS converter and animated desktop interface are available. The writer has opened in EDIUS on user-provided examples; supported input remains deliberately limited. The independent audio-sync engine is deferred.
 
 ---
 
@@ -24,9 +20,10 @@ timeline export, built for ordinary laptops (no GPU, ~2 GB RAM for 2-hour clips)
 | Timecode (23.976–59.94, drop-frame) | ✅ unit-tested incl. 10-minute boundary |
 | Export self-test project | ✅ 3 clips with known offsets, human-checkable in EDIUS |
 | 2-hour timelines | ✅ positions past 32 bits round-trip in tests (EDIUS validation pending); field widening is reported |
-| Persian / non-ASCII paths | ✅ round-tripped (a likely case on your machine) |
-| Sync engine | ⬜ phase 2 |
-| UI | ⬜ phase 4 |
+| Persian / non-ASCII paths | ✅ round-tripped in the XML/EZP workflow |
+| PluralEyes XML → EDIUS EZP | ✅ preserves every supported timeline clip, including gaps and unmatched sections |
+| Animated desktop UI | ✅ 3-second logo splash, animated workflow, modern buttons and branded Windows build |
+| Independent audio-sync engine | ⬜ deferred phase 2 |
 
 ### The one format fact that mattered
 
@@ -51,7 +48,8 @@ filler clips. `tools/ezp_analyze.py` reproduces every number from the sample.
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest     # Windows: .venv\Scripts\pip
-python -m pytest tests -q                            # 62 tests
+python app.py                                        # launch the animated desktop converter
+python -m pytest tests -q                            # 70 tests
 python tools/ezp_analyze.py                          # re-derive the format facts
 ```
 
@@ -109,8 +107,8 @@ quick sanity check in any NLE.
 2. **Phase 2** — sync engine: streamed FFmpeg decode, GCC-PHAT + log-mel
    cross-check, confidence, drift fit, global least-squares solve, `docs/ACCURACY.md`.
 3. **Phase 3** — timeline arrangement (camera→track mapping, master audio, gaps).
-4. **Phase 4** — PySide6 UI (drag & drop, confidence colours, waveform nudge, RTL fa/en).
-5. **Phase 5** — PyInstaller build + release zip.
+4. **Phase 4 (beta delivered)** — animated Tkinter desktop UI for PluralEyes XML → EDIUS EZP; polish and broader format support remain.
+5. **Phase 5 (beta delivered)** — PyInstaller Windows executable; see [WINDOWS_BUILD.md](WINDOWS_BUILD.md).
 
 ---
 
@@ -128,8 +126,9 @@ docs/EZP_FORMAT.md        the format specification (verified/inferred/unknown)
 docs/VERIFY_IN_EDIUS.md   the checklist to run in EDIUS 9
 tools/ezp_dump.py         dump any .ezp/.epj as a tree
 tools/ezp_analyze.py      re-derive every format statistic from the sample
-tests/                    62 tests: codec, timecode, all three exporters,
+tests/                    70 tests: codec, timecode, exporters, PluralEyes import,
                           2 h timelines, non-ASCII paths, template-leak guards
+assets/                   animated custom logo, EDIUS/PluralEyes marks, app icon
 samples/wedding.ezp       the reference sample project
 ```
 
@@ -138,15 +137,9 @@ samples/wedding.ezp       the reference sample project
 <a id="فارسی"></a>
 ## فارسی
 
-**SyncForge** — همگام‌سازی چند دوربینه برای **EDIUS 9** روی ویندوز ۱۰/۱۱.
-همگام‌سازی بر پایهٔ شکل موج صدا و خروجی تایم‌لاین، برای لپ‌تاپ‌های معمولی
-(بدون کارت گرافیک، حدود ۲ گیگابایت رم برای کلیپ‌های دو ساعته).
+**SyncForge** — ابزار ویندوزی تبدیل XML خروجی PluralEyes به پروژهٔ `.ezp` برای **EDIUS 9**. مبدل جایگاه و فاصله‌های ساخته‌شده توسط PluralEyes را حفظ می‌کند؛ خودش سینک صوتی جدید انجام نمی‌دهد.
 
-> **وضعیت فاز ۱:** تحلیل فرمت و خروجی‌گیرها آماده است. موتور همگام‌سازی و رابط
-> کاربری در فازهای ۲ تا ۵ اضافه می‌شوند.
-> نویسندهٔ `.ezp` از روش **قالب + وصله** استفاده می‌کند و خروجی خودش را
-> بازبینی می‌کند، اما **هنوز در EDIUS باز نشده است** —
-> [docs/VERIFY_IN_EDIUS.md](docs/VERIFY_IN_EDIUS.md) را ببینید.
+> **وضعیت بتا:** مبدل و رابط دسکتاپ انیمیشنی آمادهٔ آزمایش‌اند. کاربر نمونه‌های پروژه را در EDIUS باز کرده است؛ فرمت‌های ورودی پشتیبانی‌شده هنوز محدودند و موتور مستقل سینک صوتی به فاز بعد موکول شده است.
 
 ### چه چیزی امروز کار می‌کند
 
@@ -160,9 +153,10 @@ samples/wedding.ezp       the reference sample project
 | تایم‌کد ۲۳.۹۷۶ تا ۵۹.۹۴ | ✅ تست‌شده، شامل مرز ده‌دقیقه‌ای |
 | پروژهٔ خودآزمون | ✅ سه کلیپ با جابه‌جایی مشخص برای بررسی چشمی |
 | تایم‌لاین دو ساعته | ✅ موقعیت‌های بیش از ۳۲ بیت بررسی شد |
-| مسیرهای فارسی | ✅ رفت‌وبرگشت کامل (مورد انتظار روی سیستم شما) |
-| موتور همگام‌سازی | ⬜ فاز ۲ |
-| رابط کاربری | ⬜ فاز ۴ |
+| مسیرهای فارسی | ✅ رفت‌وبرگشت در XML و EZP |
+| تبدیل PluralEyes XML به EDIUS EZP | ✅ حفظ کلیپ‌های پشتیبانی‌شده، فاصله‌ها و بخش‌های سینک‌نشده |
+| رابط دسکتاپ انیمیشنی | ✅ لوگوی متحرک ۳ثانیه‌ای، دکمه‌های مدرن و برندهای EDIUS/PluralEyes |
+| موتور مستقل همگام‌سازی صوتی | ⬜ موکول به فاز ۲ |
 
 ### مهم‌ترین کشف فرمت
 
@@ -183,7 +177,8 @@ EDIUS موقعیت هر کلیپ روی تایم‌لاین را به‌صورت
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest
-python -m pytest tests -q          # ۶۲ تست
+python app.py                      # اجرای رابط دسکتاپ
+python -m pytest tests -q          # ۷۰ تست
 python tools/ezp_analyze.py        # بازتولید آمار فرمت از نمونه
 ```
 
@@ -213,5 +208,5 @@ python tools/ezp_analyze.py        # بازتولید آمار فرمت از ن�
 ۱. فاز ۱ (همین نسخه): تحلیل `.ezp`، خروجی‌های `.ezp`/AAF/EDL، خودآزمون، مستندات.
 ۲. فاز ۲: موتور همگام‌سازی (GCC-PHAT و بررسی متقابل log-mel، اطمینان، رانش، حل سراسری).
 ۳. فاز ۳: چیدمان تایم‌لاین (نگاشت دوربین به ترک، صدای مرجع، فاصله‌های طبیعی).
-۴. فاز ۴: رابط کاربری PySide6 (کشیدن و رها کردن، رنگ اطمینان، تنظیم دقیق، راست‌به‌چپ).
-۵. فاز ۵: بسته‌بندی با PyInstaller و انتشار فایل zip.
+۴. فاز ۴ (بتا آماده): رابط Tkinter انیمیشنی برای تبدیل PluralEyes XML به EDIUS EZP؛ توسعه و پشتیبانی قالب‌های بیشتر باقی است.
+۵. فاز ۵ (بتا آماده): فایل اجرایی ویندوز با PyInstaller؛ جزئیات در [WINDOWS_BUILD.md](WINDOWS_BUILD.md).
