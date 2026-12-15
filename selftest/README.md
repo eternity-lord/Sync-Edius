@@ -1,3 +1,5 @@
+EXPERIMENTAL: v5 timeline mapping needs EDIUS verification; source in/out and audio playback are not yet confirmed. Use a disposable project. Template metadata may remain.
+
 # Phase 1 export self-test files
 
 Download the whole package as one file: **[syncforge-selftest.zip](syncforge-selftest.zip)**

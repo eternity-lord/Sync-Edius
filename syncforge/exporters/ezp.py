@@ -7,14 +7,13 @@ parts of the format are still unproven.  This writer therefore
    own project),
 2. keeps every structural object it does not understand **byte for byte**,
 3. rebuilds the clip lists of the tracks, cloning a template clip record as the
-   prototype for every new clip and writing an absolute Q14 `Start`/`End`
-   position pair (see §4.3 — this is what makes gaps and non-zero starts
-   exact rather than approximated),
+   prototype for every new clip, writing timeline position to `In` and
+   a source range to the Q14 `Start`/`End` pair (experimental; see §4.12),
 4. adds tracks by cloning a whole template track (allocating IDs strictly above
    everything already in the file),
 5. rewrites the media database, the sequence table, the bin and
-   `MaterialInfo.xml` so the project contains *only* the SyncForge timeline and
-   none of the template author's private media, and
+   `MaterialInfo.xml` in full mode to retain only the exported timeline;
+   template metadata may still remain, so this is not a privacy scrubber, and
 6. re-parses its own output and checks that the file is still structurally
    valid and that every clip's media reference resolves.
 
@@ -1080,7 +1079,7 @@ def _set_q14(node: Node, value: int) -> None:
     """
     value = int(round(value))
     if value < 0:
-        raise EzpWriterError("negative timeline position")
+        raise EzpWriterError("negative Q14 position")
     width = 1 if value == 0 else max(4, _min_bytes(value))
     node.set_uint(value, width)
 
@@ -1429,13 +1428,12 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
             si.set_uint(source_id, max(len(si.value), _min_bytes(source_id)))
         used_ids[si.uint()] = clip.media.name
 
-    # ---- timeline position ------------------------------------------------
-    # PROVEN from the sample: the clip's Video/Audio block carries an absolute
-    # Q14 (value / 16384 = frames, sub-frame precision) Start/End pair that is
-    # independent of clip order.  741/748 sample clips satisfy
-    # End - Start == Duration * 16384 exactly; the other 7 are trimmed on the
-    # timeline (End - Start < Duration * 16384).  See docs/EZP_FORMAT.md §4.3.
-    pos_in = clip.start_frame << 14
+    # EDIUS-saved movement experiment: moving either video clip changes
+    # BODY/In (and VideoMixer/BODY/In), but not Video/Start or End.  Thus In
+    # is timeline position, not source in-point as previously assumed.
+    # Treat the Q14 range as the source range; this part remains experimental
+    # until checked with online media in EDIUS.
+    pos_in = clip.in_frame << 14
     pos_out = pos_in + (clip.duration << 14)
     media = g(body, "Video" if kind == "video" else "Audio")
     if media is None:
@@ -1464,7 +1462,7 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
         tid = g(tref, "ID")
         if tid is not None:
             tid.value = int(clip_track_id).to_bytes(len(tid.value), "little", signed=True)
-    for field_name, value in (("In", clip.in_frame), ("Duration", clip.duration)):
+    for field_name, value in (("In", clip.start_frame), ("Duration", clip.duration)):
         fld = g(body, field_name)
         if fld is None:
             fld = Node(0x78, field_name, bytes(4))

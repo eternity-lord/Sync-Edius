@@ -156,8 +156,8 @@ def test_ezp_written_then_read_back_with_positions(tmp_path):
             for c in clips.children:
                 b = g(c, "BODY")
                 mp = g(b, "Video") or g(b, "Audio")
-                start = int.from_bytes(g(mp, "Start").value, "little") / Q14
-                end = int.from_bytes(g(mp, "End").value, "little") / Q14
+                start = g(b, "In").uint()
+                end = start + g(b, "Duration").uint()
                 items.append((g(b, "SourceName").text(), start, end))
             found[name.text()] = items
 
@@ -318,8 +318,8 @@ def _read_ezp_positions(path):
                     items.append(
                         (
                             g(b, "SourceName").text(),
-                            int.from_bytes(g(mp, "Start").value, "little") / Q14,
-                            int.from_bytes(g(mp, "End").value, "little") / Q14,
+                            g(b, "In").uint(),
+                            g(b, "In").uint() + g(b, "Duration").uint(),
                         )
                     )
                 out[tname.text()] = items
@@ -371,7 +371,7 @@ def test_ezp_two_hour_timeline_exceeds_32bit(tmp_path):
     )
     tr = doc.add_track("V1", "video")
     tr.clips.append(TimelineClip(media=media, start_frame=0, duration=600))
-    tr.clips.append(TimelineClip(media=media, start_frame=two_hours - 600, duration=600))
+    tr.clips.append(TimelineClip(media=media, start_frame=two_hours - 600, in_frame=two_hours - 600, duration=600))
 
     out = tmp_path / "2h.ezp"
     report = export_ezp(doc, out)
@@ -1062,3 +1062,28 @@ def test_no_empty_clip_lists(tmp_path, conservative):
                 if n.name == "ClipList":
                     assert n.children, f"empty ClipList in {name}"
                 stack.extend(n.children)
+
+
+def test_ezp_timeline_in_and_source_range_are_distinct(tmp_path):
+    """EDIUS movement changes BODY/In, not Video/Start (v4 New/New1)."""
+    from syncforge.exporters.ezp import export_ezp
+    doc = build_selftest_doc()
+    path = tmp_path / 'position.ezp'
+    export_ezp(doc, path)
+    proj = EzpProject(path)
+    root = parse(proj.entries[proj.sequence_names()[0]])[0]
+    seq = g(root, 'TimelineSequence')
+    for tl in g(seq, 'AllTracks').children:
+        t = g(tl, 'Type')
+        if t is None or t.uint() != 0:
+            continue
+        for tr in g(tl, 'List').children:
+            cl = g(g(tr, 'BODY'), 'ClipList')
+            if cl is None:
+                continue
+            clips = [g(c, 'BODY') for c in cl.children]
+            assert [g(c, 'In').uint() for c in clips] == [0, 300, 600]
+            assert [g(g(c, 'Video'), 'Start').uint() // Q14 for c in clips] == [600, 1200, 3596]
+            assert [g(g(c, 'Video'), 'End').uint() // Q14 for c in clips] == [720, 1320, 3716]
+            return
+    pytest.fail('video track not found')

@@ -1,5 +1,11 @@
 # EDIUS 9 project format (`.ezp`) — what is verified, inferred and unknown
 
+> **Correction, round 5:** The earlier claims in this document that
+> `Video/Start` and `Audio/Start` are absolute timeline positions are not
+> supported and are superseded by §4.12. EDIUS movement tests show clip
+> `BODY/In` moves with the clip, while `Video/Start` and `End` remain unchanged.
+> Source-range interpretation and audio behavior remain to be tested in EDIUS.
+
 This document is derived **only** from the single sample in `samples/wedding.ezp`
 (EDIUS 9.00, build 20210317, project name `wedding`, sequence `Sequence1` at 59.94 fps).
 
@@ -678,3 +684,20 @@ before step 3, so any 2-second clip will do.
 * `tools/ezp_dump.py` — dumps any `.ezp` as a readable tree.
 * `docs/EZP_FORMAT.md` field notes above were produced by
   `tools/ezp_analyze.py` (numbers reproducible from the sample).
+
+
+## 4.12 Correction from EDIUS move-and-save tests (round 5)
+
+In v4, video BODY/In values were 600, 1200, 3596 frames. After the user
+moved the second clip left by 5 seconds in EDIUS and saved `v4_fullNew.ezp`,
+the values were 600, 900, 3596. After moving the third clip to a 3-second
+gap and saving `v4_fullNew1.ezp`, the values were 600, 900, 1200. The
+VideoMixer In fields mirrored these changes; Video/Start and End did not
+change. Thus our earlier cross-correlation of Start with position was wrong.
+
+The experimental v5 writer maps timeline position to BODY/In, and maps
+source in/out to Video/Start and End in Q14 units. This source-range mapping
+and the same mapping for audio are hypotheses, not proven by the move test.
+They require testing with online media, including a clip moved without trimming
+and one trimmed without moving. The existing offline screenshots only verify
+placement, not source frame selection or audio playback.
