@@ -1049,15 +1049,15 @@ def export_ezp(
 def _set_int(node: Node, value: int, report: EzpReport, what: str) -> None:
     """Write an integer, widening the field when the template's width is too small.
 
-    Lengths in this format are stored per node, so widening a field is a
-    supported operation; silently truncating (the alternative) would corrupt
-    long media.  Every widening is reported so the user knows the file deviates
-    from the template's own field widths.
+    The payload length is encoded per node, but EDIUS does not necessarily
+    accept arbitrary integer widths. Sample DurV/TotalFrames fields use 1, 2,
+    or 4 bytes, never 3. Round up to 1/2/4/8 rather than emitting 3 or 5 bytes;
+    report every widening. Widths beyond those observed remain experimental.
     """
     value = int(value)
     if value < 0:
         raise EzpWriterError(f"{what}: negative value {value}")
-    need = max(len(node.value), _min_bytes(value)) if value else len(node.value) or 1
+    need = _standard_width(max(len(node.value), _min_bytes(value)))
     if need > len(node.value):
         report.assumptions.append(
             f"{what}: template used {len(node.value)} byte(s) but {value} needs "
@@ -1070,6 +1070,13 @@ def _min_bytes(value: int) -> int:
     return max(1, (value.bit_length() + 7) // 8)
 
 
+def _standard_width(minimum: int) -> int:
+    for width in (1, 2, 4, 8):
+        if minimum <= width:
+            return width
+    raise EzpWriterError(f"integer requires more than 8 bytes: {minimum}")
+
+
 def _set_q14(node: Node, value: int) -> None:
     """Write a Q14 frame position the way EDIUS does.
 
@@ -1080,7 +1087,7 @@ def _set_q14(node: Node, value: int) -> None:
     value = int(round(value))
     if value < 0:
         raise EzpWriterError("negative Q14 position")
-    width = 1 if value == 0 else max(4, _min_bytes(value))
+    width = 1 if value == 0 else _standard_width(max(4, _min_bytes(value)))
     node.set_uint(value, width)
 
 
@@ -1467,7 +1474,7 @@ def _make_clip(proto: Node, clip, kind: str, id_pool, used_ids, report: EzpRepor
         if fld is None:
             fld = Node(0x78, field_name, bytes(4))
             body.add(fld)
-        fld.set_uint(value, max(4, len(fld.value)))
+        fld.set_uint(value, _standard_width(max(4, len(fld.value), _min_bytes(value))))
 
     # an audio clip carries `AudioPan{ID,CLASS,BODY{In?,Duration,KeyFrames}}`;
     # on all 180 sample audio clips AudioPan.BODY.Duration equals the clip's

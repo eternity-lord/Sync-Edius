@@ -358,12 +358,12 @@ def test_ezp_more_tracks_than_template(tmp_path):
 
 
 def test_ezp_two_hour_timeline_exceeds_32bit(tmp_path):
-    """2 h at 59.94 = 431 568 frames; Q14 pushes it past 32 bits (5 bytes)."""
+    """2 h at 59.94 = 431 568 frames; Q14 pushes it past 32 bits (8-byte storage)."""
     from syncforge.exporters.ezp import export_ezp
 
     fps = Fraction(60000, 1001)
     two_hours = int(2 * 3600 * (60000 / 1001))
-    assert (two_hours << 14) >> 32  # precondition: really needs 5 bytes
+    assert (two_hours << 14) >> 32  # precondition: exceeds four bytes
 
     doc = TimelineDoc(name="TwoHours", fps=fps)
     media = SourceMedia(
@@ -1087,3 +1087,18 @@ def test_ezp_timeline_in_and_source_range_are_distinct(tmp_path):
             assert [g(g(c, 'Video'), 'End').uint() // Q14 for c in clips] == [720, 1320, 3716]
             return
     pytest.fail('video track not found')
+
+
+def test_ezp_numeric_field_widths_for_long_sources():
+    """Real template uses four, not three, bytes for source lengths >65535."""
+    from syncforge.exporters.ezp import _set_int, _set_q14, EzpReport
+    from syncforge.formats.ezpcodec import Node
+    report = EzpReport(template='', sequence='', tracks=0, clips=0)
+    field = Node(0x78, 'DurV', bytes(2))
+    _set_int(field, 88196, report, 'DurV')
+    assert field.uint() == 88196
+    assert len(field.value) == 4
+    assert any('widened' in item for item in report.assumptions)
+    q = Node(0x78, 'Start', bytes(4))
+    _set_q14(q, 1 << 33)
+    assert len(q.value) == 8 and q.uint() == 1 << 33

@@ -701,3 +701,14 @@ and the same mapping for audio are hypotheses, not proven by the move test.
 They require testing with online media, including a clip moved without trimming
 and one trimmed without moving. The existing offline screenshots only verify
 placement, not source frame selection or audio playback.
+
+
+## 4.13 Long source widths (diagnostic hypothesis)
+
+EDIUS opened the short PluralEyes diagnostic but rejected the long one. The
+long export encoded `Src/DurV` and `VIFO/TotalFrames` in three bytes; the
+template uses only 1, 2, or 4 bytes for these fields, including 4 bytes for
+a 69,519-frame source. A length prefix does not prove that arbitrary integer
+payload widths are accepted by EDIUS. The writer now rounds up to 1, 2, 4 or
+8 bytes; it uses 4 bytes for 88,196 frames. The fix requires an EDIUS test;
+8-byte Q14 payloads in particular are not established by this observation.

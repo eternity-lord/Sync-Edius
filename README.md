@@ -23,7 +23,7 @@ timeline export, built for ordinary laptops (no GPU, ~2 GB RAM for 2-hour clips)
 | CMX 3600 EDL writer | ✅ per track, drop-frame aware, self-validating |
 | Timecode (23.976–59.94, drop-frame) | ✅ unit-tested incl. 10-minute boundary |
 | Export self-test project | ✅ 3 clips with known offsets, human-checkable in EDIUS |
-| 2-hour timelines | ✅ positions past 32 bits (5-byte Q14) verified; field widening is reported |
+| 2-hour timelines | ✅ positions past 32 bits round-trip in tests (EDIUS validation pending); field widening is reported |
 | Persian / non-ASCII paths | ✅ round-tripped (a likely case on your machine) |
 | Sync engine | ⬜ phase 2 |
 | UI | ⬜ phase 4 |
@@ -51,7 +51,7 @@ filler clips. `tools/ezp_analyze.py` reproduces every number from the sample.
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest     # Windows: .venv\Scripts\pip
-python -m pytest tests -q                            # 61 tests
+python -m pytest tests -q                            # 62 tests
 python tools/ezp_analyze.py                          # re-derive the format facts
 ```
 
@@ -128,7 +128,7 @@ docs/EZP_FORMAT.md        the format specification (verified/inferred/unknown)
 docs/VERIFY_IN_EDIUS.md   the checklist to run in EDIUS 9
 tools/ezp_dump.py         dump any .ezp/.epj as a tree
 tools/ezp_analyze.py      re-derive every format statistic from the sample
-tests/                    61 tests: codec, timecode, all three exporters,
+tests/                    62 tests: codec, timecode, all three exporters,
                           2 h timelines, non-ASCII paths, template-leak guards
 samples/wedding.ezp       the reference sample project
 ```
@@ -183,7 +183,7 @@ EDIUS موقعیت هر کلیپ روی تایم‌لاین را به‌صورت
 ```bash
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest
-python -m pytest tests -q          # ۶۱ تست
+python -m pytest tests -q          # ۶۲ تست
 python tools/ezp_analyze.py        # بازتولید آمار فرمت از نمونه
 ```
 
