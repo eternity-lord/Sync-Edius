@@ -22,6 +22,7 @@ A Windows desktop utility for converting PluralEyes XML timelines into **EDIUS 9
 | 2-hour timelines | ✅ positions past 32 bits round-trip in tests (EDIUS validation pending); field widening is reported |
 | Persian / non-ASCII paths | ✅ round-tripped in the XML/EZP workflow |
 | PluralEyes XML → EDIUS EZP | ✅ preserves every supported timeline clip, including gaps and unmatched sections |
+| EDIUS effect inventory | ✅ reads filter/transition names and decodes BILZ envelopes; pixel rendering not implemented yet |
 | Animated desktop UI | ✅ 3-second logo splash, animated workflow, modern buttons and branded Windows build |
 | Independent audio-sync engine | ⬜ deferred phase 2 |
 
@@ -49,7 +50,8 @@ filler clips. `tools/ezp_analyze.py` reproduces every number from the sample.
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest     # Windows: .venv\Scripts\pip
 python app.py                                        # launch the animated desktop converter
-python -m pytest tests -q                            # 70 tests
+python -m pytest tests -q                            # 74 tests
+python tools/ezp_inventory.py path/to/project.ezp    # inspect EDIUS effects/tracks
 python tools/ezp_analyze.py                          # re-derive the format facts
 ```
 
@@ -109,6 +111,7 @@ quick sanity check in any NLE.
 3. **Phase 3** — timeline arrangement (camera→track mapping, master audio, gaps).
 4. **Phase 4 (beta delivered)** — animated Tkinter desktop UI for PluralEyes XML → EDIUS EZP; polish and broader format support remain.
 5. **Phase 5 (beta delivered)** — PyInstaller Windows executable; see [WINDOWS_BUILD.md](WINDOWS_BUILD.md).
+6. **Native EDIUS renderer (research stage)** — project preview, effect adapters, QSV hardware validation and reference-frame comparisons; see [docs/RENDER_ENGINE_PLAN.md](docs/RENDER_ENGINE_PLAN.md).
 
 ---
 
@@ -126,9 +129,10 @@ docs/EZP_FORMAT.md        the format specification (verified/inferred/unknown)
 docs/VERIFY_IN_EDIUS.md   the checklist to run in EDIUS 9
 tools/ezp_dump.py         dump any .ezp/.epj as a tree
 tools/ezp_analyze.py      re-derive every format statistic from the sample
-tests/                    70 tests: codec, timecode, exporters, PluralEyes import,
-                          2 h timelines, non-ASCII paths, template-leak guards
+tests/                    74 tests: codec, timecode, exporters, XML import,
+                          effect metadata, 2 h timelines and path guards
 assets/                   animated custom logo, EDIUS/PluralEyes marks, app icon
+tools/ezp_inventory.py    inspect EDIUS filters, transitions, speeds and keyers
 samples/wedding.ezp       the reference sample project
 ```
 
@@ -155,6 +159,7 @@ samples/wedding.ezp       the reference sample project
 | تایم‌لاین دو ساعته | ✅ موقعیت‌های بیش از ۳۲ بیت بررسی شد |
 | مسیرهای فارسی | ✅ رفت‌وبرگشت در XML و EZP |
 | تبدیل PluralEyes XML به EDIUS EZP | ✅ حفظ کلیپ‌های پشتیبانی‌شده، فاصله‌ها و بخش‌های سینک‌نشده |
+| فهرست افکت‌های EDIUS | ✅ خواندن نام فیلتر/ترنزیشن و BILZ؛ رندر پیکسلی هنوز پیاده نشده |
 | رابط دسکتاپ انیمیشنی | ✅ لوگوی متحرک ۳ثانیه‌ای، دکمه‌های مدرن و برندهای EDIUS/PluralEyes |
 | موتور مستقل همگام‌سازی صوتی | ⬜ موکول به فاز ۲ |
 
@@ -178,7 +183,8 @@ EDIUS موقعیت هر کلیپ روی تایم‌لاین را به‌صورت
 python -m venv .venv
 .venv/bin/pip install numpy scipy pyaaf2 pytest
 python app.py                      # اجرای رابط دسکتاپ
-python -m pytest tests -q          # ۷۰ تست
+python -m pytest tests -q          # ۷۴ تست
+python tools/ezp_inventory.py path/to/project.ezp  # بررسی افکت‌ها و ترک‌ها
 python tools/ezp_analyze.py        # بازتولید آمار فرمت از نمونه
 ```
 
@@ -210,3 +216,4 @@ python tools/ezp_analyze.py        # بازتولید آمار فرمت از ن�
 ۳. فاز ۳: چیدمان تایم‌لاین (نگاشت دوربین به ترک، صدای مرجع، فاصله‌های طبیعی).
 ۴. فاز ۴ (بتا آماده): رابط Tkinter انیمیشنی برای تبدیل PluralEyes XML به EDIUS EZP؛ توسعه و پشتیبانی قالب‌های بیشتر باقی است.
 ۵. فاز ۵ (بتا آماده): فایل اجرایی ویندوز با PyInstaller؛ جزئیات در [WINDOWS_BUILD.md](WINDOWS_BUILD.md).
+۶. موتور رندر بومی EDIUS (مرحلهٔ امکان‌سنجی): پیش‌نمایش پروژه، افکت‌ها، بررسی QSV و مقایسه با فریم مرجع؛ [طرح و محدودیت‌ها](docs/RENDER_ENGINE_PLAN.md).
