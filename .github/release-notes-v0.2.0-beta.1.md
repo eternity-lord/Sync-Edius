@@ -1,6 +1,6 @@
-## First public SyncForge Windows desktop beta
+## First dedicated SyncForge Windows converter release
 
-SyncForge converts supported **PluralEyes Final Cut Pro 7 XML** sync timelines into editable **EDIUS 9 `.ezp` projects**. To our knowledge, it is the first publicly released, purpose-built converter for this PluralEyes-to-EDIUS workflow.
+This is the first release focused on SyncForge as a Windows desktop converter for the PluralEyes-to-EDIUS workflow; `v0.1.0-phase1` was the earlier format-analysis and export self-test milestone. SyncForge converts supported **PluralEyes Final Cut Pro 7 XML** sync timelines into editable **EDIUS 9 `.ezp` projects**. To our knowledge, it is the first publicly released, purpose-built converter for this workflow.
 
 ### What it does
 
