@@ -1,17 +1,36 @@
 name: Build Windows app
+
 on:
   workflow_dispatch:
-  push:
-    branches: ['arena/63a4a528-sync-edius']
+  pull_request:
+    branches: [main]
     paths:
       - 'syncforge/**'
+      - 'tests/**'
+      - 'tools/**'
       - 'app.py'
       - 'samples/wedding.ezp'
       - 'assets/**'
+      - 'README.md'
+      - 'WINDOWS_BUILD.md'
+      - '.github/workflows/windows-build.yml'
+  push:
+    branches:
+      - main
+      - 'arena/63a4a528-sync-edius'
+    paths:
+      - 'syncforge/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'app.py'
+      - 'samples/wedding.ezp'
+      - 'assets/**'
+      - 'README.md'
+      - 'WINDOWS_BUILD.md'
       - '.github/workflows/windows-build.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -42,7 +61,4 @@ jobs:
           name: SyncForge-Windows
           path: dist/SyncForge.exe
           if-no-files-found: error
-      - name: Publish executable to beta release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.1.0-phase1 dist/SyncForge.exe --clobber
+          retention-days: 30

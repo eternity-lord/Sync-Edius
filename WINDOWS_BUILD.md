@@ -1,7 +1,10 @@
-# SyncForge Windows beta
+# SyncForge for Windows — beta
+
+**Download:** [SyncForge v0.2.0-beta.1](https://github.com/eternity-lord/Sync-Edius/releases/download/v0.2.0-beta.1/SyncForge.exe)
 
 SyncForge converts the tested PluralEyes Final Cut Pro 7 XML subset into an
-EDIUS EZP project. It does not perform syncing itself.
+EDIUS 9 EZP project. It preserves the timeline produced by PluralEyes; it does
+not perform syncing itself or render a movie.
 
 ## Known limitations
 
@@ -39,5 +42,6 @@ pyinstaller --noconfirm --clean --onefile --windowed --name SyncForge `
   app.py
 ```
 
-The file is `dist\SyncForge.exe`. GitHub Actions also builds it on Windows and
-publishes the new executable to the beta release when the workflow can run.
+The file is `dist\SyncForge.exe`. GitHub Actions runs the tests, builds the
+Windows executable, and uploads it as a workflow artifact for pushes and pull
+requests. The published release contains the separately attached executable.
