@@ -44,6 +44,7 @@ pyinstaller --noconfirm --clean --onefile --windowed --name SyncForge `
 
 The file is `dist\SyncForge.exe`. GitHub Actions runs tests and builds the Windows
 executable for pushes, pull requests, and manual workflow runs. Builds are
-uploaded as workflow artifacts. To publish the one-time v0.2.0-beta.1 release,
-run **Build Windows app** on the `main` branch and enable
-`publish_release`; the release job uses the executable built in that same run.
+uploaded as workflow artifacts. To refresh the executable attached to the
+existing v0.2.0-beta.1 release, run **Build Windows app** manually on `main`
+or the active release branch and enable `publish_release`. The publish job
+replaces the previous `SyncForge.exe` with the executable built in that run.
