@@ -213,7 +213,7 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         try:
-            self.icon_img = tk.PhotoImage(file=str(resource_path("assets/mamad-logo-small.png")))
+            self.icon_img = tk.PhotoImage(file=str(resource_path("assets/syncforge-logo.png")))
             self.iconphoto(True, self.icon_img)
         except tk.TclError:
             self.icon_img = None
@@ -242,7 +242,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.destroy)
 
     def _load_static_assets(self):
-        self.main_logo = tk.PhotoImage(file=str(resource_path("assets/mamad-logo-small.png")))
+        self.main_logo = tk.PhotoImage(file=str(resource_path("assets/syncforge-logo.png")))
         self.main_logo = self.main_logo.subsample(2, 2)
         self.pluraleyes_logo = tk.PhotoImage(file=str(resource_path("assets/brand-pluraleeyes.png")))
         self.pluraleyes_logo = self.pluraleyes_logo.subsample(2, 2)
@@ -534,7 +534,7 @@ class App(tk.Tk):
                       fill=CYAN, font=(FONT, 7, "bold"))
         try:
             self.splash_logo_image = tk.PhotoImage(
-                master=self, file=str(resource_path("assets/mamad-logo-splash.gif")),
+                master=self, file=str(resource_path("assets/syncforge-splash.gif")),
                 format="gif -index 0"
             )
         except tk.TclError:
@@ -580,10 +580,10 @@ class App(tk.Tk):
         self.splash.update_idletasks()
 
     def _load_animated_logo(self):
-        path = resource_path("assets/mamad-logo-splash.gif")
+        path = resource_path("assets/syncforge-splash.gif")
         frames = []
         # The bundled intro asset is a three-second, 60-frame GIF. If a Tk
-        # build lacks indexed-GIF support, fall back cleanly to the PNG logo.
+        # build lacks indexed-GIF support, fall back cleanly to the static logo.
         for index in range(60):
             try:
                 frame = tk.PhotoImage(master=self, file=str(path),
