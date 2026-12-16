@@ -1,0 +1,7 @@
+SyncForge Self Test  (60000/1001 fps, 48000 Hz)
+
+One EDL per track. Import each one on its own target track in EDIUS:
+  File > Import > EDL ...  then choose the matching track.
+
+  syncforge_vV1.edl   ->  V1 (video)
+  syncforge_aA1.edl   ->  A1 (audio)

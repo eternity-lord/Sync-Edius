@@ -1,0 +1,10 @@
+.venv/
+.scratch/
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.release/
+out/
+.pytest_cache/

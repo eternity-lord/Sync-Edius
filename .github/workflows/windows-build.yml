@@ -1,0 +1,64 @@
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'syncforge/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'app.py'
+      - 'samples/wedding.ezp'
+      - 'assets/**'
+      - 'README.md'
+      - 'WINDOWS_BUILD.md'
+      - '.github/workflows/windows-build.yml'
+  push:
+    branches:
+      - main
+      - 'arena/63a4a528-sync-edius'
+    paths:
+      - 'syncforge/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'app.py'
+      - 'samples/wedding.ezp'
+      - 'assets/**'
+      - 'README.md'
+      - 'WINDOWS_BUILD.md'
+      - '.github/workflows/windows-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install build and test tools
+        run: python -m pip install pyinstaller pytest pyaaf2
+      - name: Run tests
+        run: python -m pytest tests -q
+      - name: Build Windows executable
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed --name SyncForge
+          --icon assets/syncforge.ico
+          --add-data "samples/wedding.ezp;samples"
+          --add-data "assets/mamad-logo-small.png;assets"
+          --add-data "assets/mamad-logo-splash.gif;assets"
+          --add-data "assets/brand-pluraleeyes.png;assets"
+          --add-data "assets/brand-edius.png;assets"
+          app.py
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: SyncForge-Windows
+          path: dist/SyncForge.exe
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,29 @@
+SyncForge EDIUS export report
+============================
+template       : wedding.ezp
+sequence       : SyncForge Self Test
+tracks written : 2
+clips written  : 4
+
+Verification:
+  [ok] template had 3 video track(s); 2 surplus one(s) left in place as empty tracks (no ClipList/VideoMixerList, the template's own empty-track shape)
+  [ok] template had 4 audio track(s); 3 surplus one(s) left in place as empty tracks (no ClipList/VideoMixerList, the template's own empty-track shape)
+  [ok] ClipGroupList removed: its 179 template group(s) referenced removed clips and no exported clip is linked
+  [ok] every clip's Track/ID resolves to an existing track
+  [ok] every video clip's VideoMixer/ID resolves in its track's VideoMixerList
+  [ok] audio clips are audio-shaped (Audio + AudioPan, AudioPan/Duration == Duration)
+  [ok] GUI track-state lists mirror the real track counts
+  [ok] every TrackPatch route indexes an existing track
+  [ok] title (type 1) track list mirrors the video track count
+  [ok] track content counts: type0=3, type1=0, type2=1, type4=1, type5=1, type6=0, type7=0
+  [ok] sequence table entry mirror of TimelineSequenceSettings refreshed
+  [ok] media database: appended 2 SyncForge source(s)
+  [ok] active timeline sequence repointed at the exported sequence (conservative mode keeps the other template sequences)
+  [ok] output re-opened; 480 clip record(s) present, expected 6 (4 timeline + 2 template transition/effect placeholders)
+  [ok] all 45 zip entries parse as valid node trees
+
+Assumptions used (must be confirmed in EDIUS):
+  [!] project-level VideoInfo/AudioInfo patched in place; no new fields added
+  [!] Source.Id: template used 1 byte(s) but 281 needs 2; field widened (lengths are per-node in this format)
+  [!] Source.Id: template used 1 byte(s) but 282 needs 2; field widened (lengths are per-node in this format)
+  [!] conservative mode: template sequences and MaterialInfo.xml left untouched; the exported sequence's clip lists, track companion lists (title/GUI/TrackPatch), table mirror and active-sequence pointers were rewritten, and the media database was appended to (existing entries kept)
